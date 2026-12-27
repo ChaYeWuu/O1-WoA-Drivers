@@ -38,6 +38,7 @@ extern "C" {
 #define O1BATT_BOARD_UNKNOWN        0U
 #define O1BATT_BOARD_JINGHU         1U  /* Xiaomi Pad 7 Ultra (O80, 2S, otg_en=GPIO_229) */
 #define O1BATT_BOARD_DIJUN          2U  /* Xiaomi 15S Pro     (O2S, 1S, otg_en=GPIO_230) */
+#define O1BATT_BOARD_VIOLIN         3U  /* Xiaomi Pad 7S Pro  (O81A, 1S2P, otg_en=GPIO_229) */
 
 /* Fuel-gauge / pack topology identifiers */
 #define O1BATT_TOPO_AUTO            0U
@@ -111,6 +112,7 @@ extern "C" {
 #define O1BATT_PD_FLAG_DP_PRESERVED     0x00000010U  /* Active o1dp contract preserved */
 #define O1BATT_PD_FLAG_DR_SWAP_DONE     0x00000020U
 #define O1BATT_PD_FLAG_VBUS_GUARD_TRIP  0x00000040U  /* OTG blocked due to live VBUS or low SoC */
+#define O1BATT_PD_FLAG_OVP14_VERIFIED   0x00000080U  /* Both SC6601A & SC8585 14V OVP readback OK */
 
 /* Main status structure returned by IOCTL_O1BATT_GET_STATUS / IOCTL_O1BATT_FORCE_POLL */
 typedef struct _O1BATT_STATUS_INFO {
@@ -255,7 +257,17 @@ typedef struct _O1BATT_DIAG_INFO {
     uint32_t i2c20_recoveries;
     uint32_t i2c6_recoveries;
     uint32_t battc_status_notifies;
-    uint32_t reserved;
+    uint8_t  sc_reg_hk_ctrl2;       /* SC6601A reg 0x08 ([5]=VAC_PD) */
+    uint8_t  sc8585_dev_id;         /* SC8585 Master @ I2C20:0x6E reg 0x6E (expect 0x85) */
+    uint8_t  sc8585_ctrl1;          /* SC8585 Master @ I2C20:0x6E reg 0x0B ([7]=CHG_EN=0) */
+    uint8_t  sc8585_ovpgate_stat;   /* SC8585 Master @ I2C20:0x6E reg 0x0F ([7]=OVPGATE_STAT) */
+    uint16_t sc_chg_fault;          /* SC6601A reg 0x52..0x53 (16-bit LE CHG_FAULT) */
+    uint16_t gpio_raw_bits;         /* b0=GPIO210, b1=GPIO212, b2=GPIO229, b3=GPIO107, b4=GPIO119 */
+    uint8_t  sc_reg_ovp;            /* SC6601A reg 0x04 (VAC/VBUS OVP, 0x43 = 14V/14V) */
+    uint8_t  sc_reg_vindpm;         /* SC6601A reg 0x33 (VINDPM, 0x06=4.6V, 0x0A=8.2V) */
+    uint8_t  sc8585_usb_ovp;        /* SC8585 Master reg 0x03 (0x03 = 14V) */
+    uint8_t  sc8585_bus_out_ovp;    /* SC8585 Master reg 0x05 (0x2D = 12V/5V 2:1) */
+    uint32_t ovp14_verified;        /* 1 = both SC6601A 0x04==0x43 & SC8585 14V OVP verified */
 } O1BATT_DIAG_INFO;
 
 #ifdef __cplusplus

@@ -66,6 +66,7 @@ O1W_BOOL o1w_tlv_find(const O1W_U8 *buf, O1W_U32 len, O1W_U16 target_type,
 #define O1W_MAX_SCAN_SSIDS        16U
 #define O1W_MAX_SCAN_CHANNELS     64U
 #define O1W_MAX_CONNECT_BSS       8U
+#define O1W_MAX_ALGO_LIST         8U
 #define O1W_MAX_CIPHER_KEYS       8U
 #define O1W_MAX_PRIVACY_EXEMPT    16U
 #define O1W_MAX_KEY_BYTES         32U
@@ -166,6 +167,12 @@ typedef struct _O1W_PARSED_CONNECT {
     O1W_U32  auth_algo;
     O1W_U32  ucast_cipher;
     O1W_U32  mcast_cipher;
+    O1W_U32  auth_count;
+    O1W_U32  auth_algos[O1W_MAX_ALGO_LIST];
+    O1W_U32  ucast_count;
+    O1W_U32  ucast_ciphers[O1W_MAX_ALGO_LIST];
+    O1W_U32  mcast_count;
+    O1W_U32  mcast_ciphers[O1W_MAX_ALGO_LIST];
     O1W_U32  extra_ie_len;
     O1W_U8   extra_ies[O1W_MAX_IE_BYTES];
     O1W_U32  bss_count;
@@ -302,6 +309,25 @@ O1W_U32 o1w_build_beacon_body_ex(
 O1W_U32 o1w_build_beacon_body(
     O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
     O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U64 tsf);
+
+/* Helper: synthesize clean 802.11 Beacon body preserving exact verbatim AP security IEs (RSN / WPA / RSNXE) */
+O1W_U32 o1w_build_beacon_body_ies(
+    O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
+    O1W_U8 channel, O1W_U16 bcn_int, O1W_U16 orig_cap_info,
+    const O1W_U8 *rsn_ie, O1W_U16 rsn_ie_len,
+    const O1W_U8 *wpa_ie, O1W_U16 wpa_ie_len,
+    const O1W_U8 *rsnxe_ie, O1W_U16 rsnxe_ie_len,
+    O1W_U64 tsf);
+
+/* Helper: build dynamic AssocReq RSN IE for selected auth/cipher/MFP/PMKID */
+O1W_U32 o1w_build_assoc_rsn_ie(
+    O1W_U8 *out, O1W_U32 cap,
+    O1W_U32 auth_algo, O1W_U32 ucast_cipher, O1W_U8 group_cipher,
+    O1W_BOOL mfp_enabled, O1W_U16 ap_rsn_caps,
+    O1W_BOOL ap_has_8021x, O1W_BOOL ap_has_8021x_256,
+    O1W_BOOL ap_has_psk, O1W_BOOL ap_has_psk_256,
+    O1W_U8 ap_mgmt_cipher,
+    const O1W_U8 *pmkid, O1W_BOOL has_pmkid);
 
 #ifdef __cplusplus
 }

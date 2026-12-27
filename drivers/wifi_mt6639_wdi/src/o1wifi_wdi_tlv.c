@@ -426,9 +426,9 @@ O1W_U32 o1w_tlv_encode_adapter_capabilities(
     O1W_WIRE_VIRTUALIZATION_CAPS vc;
     O1W_WIRE_P2P_CAPS_V1_1 p2pc;
     O1W_WIRE_DATAPATH_CAPS dpc;
-    O1W_WIRE_ALGO_PAIR ucast[12];
-    O1W_WIRE_ALGO_PAIR mcast[12];
-    O1W_WIRE_ALGO_PAIR mgmt[4];
+    O1W_WIRE_ALGO_PAIR ucast[16];
+    O1W_WIRE_ALGO_PAIR mcast[16];
+    O1W_WIRE_ALGO_PAIR mgmt[6];
     O1W_U32 nu = 0, nm = 0, nmg = 0;
     O1W_U32 peer_ver, ic_len, sc_len, p2p_len;
     O1W_U8 p2p_if_mac[6];
@@ -550,6 +550,7 @@ O1W_U32 o1w_tlv_encode_adapter_capabilities(
     mcast[nm].AuthAlgorithm = O1W_AUTH_RSNA_PSK; mcast[nm++].CipherAlgorithm = O1W_CIPHER_CCMP;
     mcast[nm].AuthAlgorithm = O1W_AUTH_RSNA_PSK; mcast[nm++].CipherAlgorithm = O1W_CIPHER_TKIP;
     mcast[nm].AuthAlgorithm = O1W_AUTH_RSNA;     mcast[nm++].CipherAlgorithm = O1W_CIPHER_CCMP;
+    mcast[nm].AuthAlgorithm = O1W_AUTH_RSNA;     mcast[nm++].CipherAlgorithm = O1W_CIPHER_TKIP;
     mcast[nm].AuthAlgorithm = O1W_AUTH_WPA_PSK;  mcast[nm++].CipherAlgorithm = O1W_CIPHER_CCMP;
     mcast[nm].AuthAlgorithm = O1W_AUTH_WPA_PSK;  mcast[nm++].CipherAlgorithm = O1W_CIPHER_TKIP;
     if (cfg->support_wpa3_sae) {
@@ -565,6 +566,7 @@ O1W_U32 o1w_tlv_encode_adapter_capabilities(
     o1w_tlv_write_raw(&w, O1W_TLV_MULTICAST_DATA_ALGORITHM_LIST, mcast, nm * (O1W_U32)sizeof(O1W_WIRE_ALGO_PAIR));
     if (cfg->support_wpa3_sae) {
         mgmt[nmg].AuthAlgorithm = O1W_AUTH_RSNA_PSK; mgmt[nmg++].CipherAlgorithm = O1W_CIPHER_BIP;
+        mgmt[nmg].AuthAlgorithm = O1W_AUTH_RSNA;     mgmt[nmg++].CipherAlgorithm = O1W_CIPHER_BIP;
         mgmt[nmg].AuthAlgorithm = O1W_AUTH_WPA3_SAE; mgmt[nmg++].CipherAlgorithm = O1W_CIPHER_BIP;
         mgmt[nmg].AuthAlgorithm = O1W_AUTH_WPA3_SAE; mgmt[nmg++].CipherAlgorithm = O1W_CIPHER_BIP_GMAC_256;
         o1w_tlv_write_raw(&w, O1W_TLV_MULTICAST_MGMT_ALGORITHM_LIST, mgmt, nmg * (O1W_U32)sizeof(O1W_WIRE_ALGO_PAIR));
@@ -1082,11 +1084,29 @@ O1W_NDIS_STATUS o1w_tlv_decode_connect_params(
                     }
                     out->has_ssid = O1W_TRUE;
                 } else if (st == O1W_TLV_AUTH_ALGO_LIST && sl >= 4U) {
-                    out->auth_algo = rd_le32(sv);
+                    O1W_U32 j, n = sl / 4U;
+                    for (j = 0U; j < n && out->auth_count < O1W_MAX_ALGO_LIST; j++) {
+                        out->auth_algos[out->auth_count++] = rd_le32(sv + j * 4U);
+                    }
+                    if (out->auth_count > 0U) {
+                        out->auth_algo = out->auth_algos[0];
+                    }
                 } else if (st == O1W_TLV_UNICAST_CIPHER_ALGO_LIST && sl >= 4U) {
-                    out->ucast_cipher = rd_le32(sv);
+                    O1W_U32 j, n = sl / 4U;
+                    for (j = 0U; j < n && out->ucast_count < O1W_MAX_ALGO_LIST; j++) {
+                        out->ucast_ciphers[out->ucast_count++] = rd_le32(sv + j * 4U);
+                    }
+                    if (out->ucast_count > 0U) {
+                        out->ucast_cipher = out->ucast_ciphers[0];
+                    }
                 } else if (st == O1W_TLV_MULTICAST_CIPHER_ALGO_LIST && sl >= 4U) {
-                    out->mcast_cipher = rd_le32(sv);
+                    O1W_U32 j, n = sl / 4U;
+                    for (j = 0U; j < n && out->mcast_count < O1W_MAX_ALGO_LIST; j++) {
+                        out->mcast_ciphers[out->mcast_count++] = rd_le32(sv + j * 4U);
+                    }
+                    if (out->mcast_count > 0U) {
+                        out->mcast_cipher = out->mcast_ciphers[0];
+                    }
                 } else if (st == O1W_TLV_EXTRA_ASSOCIATION_REQUEST_IES) {
                     O1W_U32 copy_len = (sl <= O1W_MAX_IE_BYTES) ? sl : O1W_MAX_IE_BYTES;
                     if (copy_len > 0U) {
@@ -1203,6 +1223,40 @@ O1W_NDIS_STATUS o1w_tlv_decode_add_cipher_keys(
                         return O1W_NDIS_STATUS_INVALID_DATA;
                     }
                     wdi_copy(k->rsc, sv, 6U);
+                } else if (st == O1W_TLV_CIPHER_KEY_TKIP_INFO) {
+                    O1W_TLV_CURSOR tk;
+                    O1W_U16 tt = 0, tl = 0;
+                    const O1W_U8 *tv = (const O1W_U8 *)0;
+                    O1W_U8 tk_key[16], tk_mic[16];
+                    O1W_BOOL got_tk = O1W_FALSE, got_mic = O1W_FALSE;
+                    wdi_zero(tk_key, sizeof(tk_key));
+                    wdi_zero(tk_mic, sizeof(tk_mic));
+                    o1w_tlv_cursor_init(&tk, sv, sl);
+                    while (o1w_tlv_next(&tk, &tt, &tv, &tl)) {
+                        if (tt == O1W_TLV_CIPHER_KEY_TKIP_KEY) {
+                            if (tl != 16U) {
+                                return O1W_NDIS_STATUS_INVALID_DATA;
+                            }
+                            wdi_copy(tk_key, tv, 16U);
+                            got_tk = O1W_TRUE;
+                        } else if (tt == O1W_TLV_CIPHER_KEY_TKIP_MIC) {
+                            if (tl != 16U) {
+                                return O1W_NDIS_STATUS_INVALID_DATA;
+                            }
+                            wdi_copy(tk_mic, tv, 16U);
+                            got_mic = O1W_TRUE;
+                        }
+                    }
+                    if (tk.malformed || !got_tk) {
+                        return O1W_NDIS_STATUS_INVALID_DATA;
+                    }
+                    wdi_copy(k->key_bytes, tk_key, 16U);
+                    if (got_mic) {
+                        wdi_copy(k->key_bytes + 16U, tk_mic, 16U);
+                        k->key_len = 32U;
+                    } else {
+                        k->key_len = 16U;
+                    }
                 } else if (st == O1W_TLV_CIPHER_KEY_CCMP_KEY
                         || st == O1W_TLV_CIPHER_KEY_GCMP_KEY
                         || st == O1W_TLV_CIPHER_KEY_GCMP_256_KEY
@@ -1468,4 +1522,185 @@ O1W_U32 o1w_build_beacon_body(
     O1W_U8 channel, O1W_BOOL wpa2_rsn, O1W_BOOL wpa3_sae, O1W_U64 tsf)
 {
     return o1w_build_beacon_body_ex(out, cap, ssid, ssid_len, channel, wpa2_rsn, wpa3_sae, 4U, tsf);
+}
+
+static O1W_BOOL is_valid_ie_blob(const O1W_U8 *ie, O1W_U16 len)
+{
+    return (ie != (const O1W_U8 *)0 && len >= 2U && (O1W_U32)ie[1] + 2U == (O1W_U32)len)
+           ? O1W_TRUE : O1W_FALSE;
+}
+
+O1W_U32 o1w_build_beacon_body_ies(
+    O1W_U8 *out, O1W_U32 cap, const O1W_U8 *ssid, O1W_U8 ssid_len,
+    O1W_U8 channel, O1W_U16 bcn_int, O1W_U16 orig_cap_info,
+    const O1W_U8 *rsn_ie, O1W_U16 rsn_ie_len,
+    const O1W_U8 *wpa_ie, O1W_U16 wpa_ie_len,
+    const O1W_U8 *rsnxe_ie, O1W_U16 rsnxe_ie_len,
+    O1W_U64 tsf)
+{
+    static const O1W_U8 supp_rates[10] = {
+        0x01U, 0x08U, 0x82U, 0x84U, 0x8BU, 0x96U, 0x24U, 0x30U, 0x48U, 0x6CU
+    };
+    static const O1W_U8 supp_rates_5g[10] = {
+        0x01U, 0x08U, 0x8CU, 0x12U, 0x98U, 0x24U, 0xB0U, 0x48U, 0x60U, 0x6CU
+    };
+    O1W_BOOL use_rsn   = is_valid_ie_blob(rsn_ie, rsn_ie_len);
+    O1W_BOOL use_wpa   = is_valid_ie_blob(wpa_ie, wpa_ie_len);
+    O1W_BOOL use_rsnxe = is_valid_ie_blob(rsnxe_ie, rsnxe_ie_len);
+    O1W_U16 cap_info = 0x0421U; /* ESS | ShortPreamble | ShortSlot */
+    O1W_U32 pos = 0U;
+    O1W_U32 need;
+
+    if (ssid_len > O1W_MAX_SSID_LEN) {
+        return 0U;
+    }
+    if (use_rsn || use_wpa || (orig_cap_info & 0x0010U)) {
+        cap_info |= 0x0010U; /* Privacy bit */
+    }
+    need = 12U + (2U + (O1W_U32)ssid_len) + 10U + 3U
+         + (use_rsn ? (O1W_U32)rsn_ie_len : 0U)
+         + (use_wpa ? (O1W_U32)wpa_ie_len : 0U)
+         + (use_rsnxe ? (O1W_U32)rsnxe_ie_len : 0U);
+    if (!out || cap < need) {
+        return 0U;
+    }
+    wr_le64(out + pos, tsf); pos += 8U;
+    wr_le16(out + pos, bcn_int ? bcn_int : 100U); pos += 2U;
+    wr_le16(out + pos, cap_info); pos += 2U;
+
+    /* SSID IE (ID=0) */
+    out[pos++] = 0x00U;
+    out[pos++] = ssid_len;
+    if (ssid_len > 0U && ssid) {
+        wdi_copy(out + pos, ssid, ssid_len);
+        pos += ssid_len;
+    }
+
+    /* Supported Rates IE (ID=1): 5 GHz OFDM vs 2.4 GHz DSSS/ERP */
+    wdi_copy(out + pos, (channel > 14U) ? supp_rates_5g : supp_rates, 10U);
+    pos += 10U;
+
+    /* DS Parameter Set IE (ID=3) */
+    out[pos++] = 0x03U;
+    out[pos++] = 0x01U;
+    out[pos++] = channel;
+
+    /* Verbatim AP Security IEs (preserves exact AKM/Cipher/Caps/BIP for WlanSvc & 4-way M3 check) */
+    if (use_rsn) {
+        wdi_copy(out + pos, rsn_ie, rsn_ie_len);
+        pos += rsn_ie_len;
+    }
+    if (use_wpa) {
+        wdi_copy(out + pos, wpa_ie, wpa_ie_len);
+        pos += wpa_ie_len;
+    }
+    if (use_rsnxe) {
+        wdi_copy(out + pos, rsnxe_ie, rsnxe_ie_len);
+        pos += rsnxe_ie_len;
+    }
+    return pos;
+}
+
+O1W_U32 o1w_build_assoc_rsn_ie(
+    O1W_U8 *out, O1W_U32 cap,
+    O1W_U32 auth_algo, O1W_U32 ucast_cipher, O1W_U8 group_cipher,
+    O1W_BOOL mfp_enabled, O1W_U16 ap_rsn_caps,
+    O1W_BOOL ap_has_8021x, O1W_BOOL ap_has_8021x_256,
+    O1W_BOOL ap_has_psk, O1W_BOOL ap_has_psk_256,
+    O1W_U8 ap_mgmt_cipher,
+    const O1W_U8 *pmkid, O1W_BOOL has_pmkid)
+{
+    O1W_U8 grp, pw, akm, bip;
+    O1W_U16 rsn_caps = 0U;
+    O1W_BOOL need_bip = O1W_FALSE;
+    O1W_U32 pos = 0U;
+    O1W_U32 need;
+
+    if (!out) {
+        return 0U;
+    }
+    grp = (group_cipher == 2U || group_cipher == 4U || group_cipher == 8U || group_cipher == 9U)
+          ? group_cipher : 4U;
+
+    if (ucast_cipher == O1W_CIPHER_TKIP) {
+        pw = 2U;
+    } else if (ucast_cipher == O1W_CIPHER_GCMP) {
+        pw = 8U;
+    } else if (ucast_cipher == O1W_CIPHER_GCMP_256) {
+        pw = 9U;
+    } else {
+        pw = 4U; /* AES-CCMP-128 */
+    }
+
+    if (auth_algo == O1W_AUTH_RSNA) {
+        if ((mfp_enabled && ap_has_8021x_256) || (!ap_has_8021x && ap_has_8021x_256)) {
+            akm = 5U; /* 802.1X-SHA256 */
+        } else {
+            akm = 1U; /* 802.1X */
+        }
+    } else if (auth_algo == O1W_AUTH_WPA3_ENT) {
+        akm = 5U; /* 802.1X-SHA256 */
+    } else if (auth_algo == O1W_AUTH_WPA3_SAE) {
+        akm = 8U; /* SAE */
+    } else if (auth_algo == O1W_AUTH_OWE) {
+        akm = 18U; /* OWE */
+    } else {
+        if ((mfp_enabled && ap_has_psk_256 && !ap_has_psk) || (!ap_has_psk && ap_has_psk_256)) {
+            akm = 6U; /* PSK-SHA256 */
+        } else {
+            akm = 2U; /* PSK */
+        }
+    }
+
+    if (auth_algo == O1W_AUTH_WPA3_SAE || auth_algo == O1W_AUTH_WPA3_ENT || auth_algo == O1W_AUTH_OWE) {
+        rsn_caps = 0x00C0U; /* MFPC | MFPR */
+        need_bip = O1W_TRUE;
+    } else if (mfp_enabled) {
+        rsn_caps = 0x0080U; /* MFPC */
+        if (ap_rsn_caps & 0x0040U) {
+            rsn_caps |= 0x0040U; /* MFPR */
+        }
+        if (ap_mgmt_cipher != 0U) {
+            need_bip = O1W_TRUE;
+        }
+    }
+
+    if (!pmkid) {
+        has_pmkid = O1W_FALSE;
+    }
+    need = 22U;
+    if (has_pmkid) {
+        need += 18U; /* PMKID count (2B) + 1 PMKID (16B) */
+    } else if (need_bip) {
+        need += 2U;  /* PMKID count = 0 (2B) required before Group Management Cipher */
+    }
+    if (need_bip) {
+        need += 4U;  /* Group Management Cipher Suite (4B) */
+    }
+    if (cap < need || need > 257U) {
+        return 0U;
+    }
+
+    out[pos++] = 0x30U;
+    out[pos++] = (O1W_U8)(need - 2U);
+    out[pos++] = 0x01U; out[pos++] = 0x00U;               /* Version 1 */
+    out[pos++] = 0x00U; out[pos++] = 0x0FU; out[pos++] = 0xACU; out[pos++] = grp;
+    out[pos++] = 0x01U; out[pos++] = 0x00U;               /* Pairwise count = 1 */
+    out[pos++] = 0x00U; out[pos++] = 0x0FU; out[pos++] = 0xACU; out[pos++] = pw;
+    out[pos++] = 0x01U; out[pos++] = 0x00U;               /* AKM count = 1 */
+    out[pos++] = 0x00U; out[pos++] = 0x0FU; out[pos++] = 0xACU; out[pos++] = akm;
+    wr_le16(out + pos, rsn_caps); pos += 2U;
+
+    if (has_pmkid) {
+        out[pos++] = 0x01U; out[pos++] = 0x00U;
+        wdi_copy(out + pos, pmkid, 16U);
+        pos += 16U;
+    } else if (need_bip) {
+        out[pos++] = 0x00U; out[pos++] = 0x00U;
+    }
+    if (need_bip) {
+        bip = ap_mgmt_cipher ? ap_mgmt_cipher : 0x06U; /* Default BIP-CMAC-128 */
+        out[pos++] = 0x00U; out[pos++] = 0x0FU; out[pos++] = 0xACU; out[pos++] = bip;
+    }
+    return pos;
 }

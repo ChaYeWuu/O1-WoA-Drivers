@@ -38,6 +38,7 @@ extern "C" {
 /* Target board IDs */
 #define O1BTN_TARGET_ID_JINGHU      1u
 #define O1BTN_TARGET_ID_DIJUN       2u
+#define O1BTN_TARGET_ID_VIOLIN      3u
 
 /* Debounced logical button mask bits */
 #define O1BTN_MASK_VOL_UP           (1u << 0)

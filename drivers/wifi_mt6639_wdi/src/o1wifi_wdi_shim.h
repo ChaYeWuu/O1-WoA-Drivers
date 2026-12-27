@@ -56,6 +56,7 @@ typedef struct _O1W_HW_OPS {
     void            (*hw_log)(void *hw_ctx, const char *msg);
     O1W_U64         (*hw_rxq_lock)(void *hw_ctx);
     void            (*hw_rxq_unlock)(void *hw_ctx, O1W_U64 token);
+    O1W_NDIS_STATUS (*hw_reset)(void *hw_ctx, O1W_WDI_PORT_ID port_id);
 } O1W_HW_OPS;
 
 /* =========================================================================

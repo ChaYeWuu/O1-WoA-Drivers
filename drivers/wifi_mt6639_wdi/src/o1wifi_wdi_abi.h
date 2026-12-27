@@ -804,6 +804,9 @@ _Static_assert(offsetof(O1W_NDIS_MINIPORT_DRIVER_CHARACTERISTICS, DirectOidReque
 #define O1W_TLV_SET_AUTO_POWER_SAVE               0x0045U
 #define O1W_TLV_PACKET_FILTER_PARAMETERS          0x0047U
 #define O1W_TLV_PRIVACY_EXEMPTION_ENTRY           0x0048U
+#define O1W_TLV_CIPHER_KEY_TKIP_KEY               0x0049U
+#define O1W_TLV_CIPHER_KEY_TKIP_MIC               0x004AU
+#define O1W_TLV_CIPHER_KEY_TKIP_INFO              0x004BU
 #define O1W_TLV_PEER_MAC_ADDRESS                  0x004CU
 #define O1W_TLV_CIPHER_KEY_ID                     0x004DU
 #define O1W_TLV_CIPHER_KEY_TYPE_INFO              0x004EU
@@ -876,6 +879,7 @@ _Static_assert(offsetof(O1W_NDIS_MINIPORT_DRIVER_CHARACTERISTICS, DirectOidReque
 #define O1W_AUTH_RSNA_PSK   7U  /* WPA2-PSK */
 #define O1W_AUTH_WPA3_SAE   9U  /* WPA3-Personal SAE */
 #define O1W_AUTH_OWE        10U /* Enhanced Open */
+#define O1W_AUTH_WPA3_ENT   11U /* WPA3-Enterprise */
 
 /* Cipher Algorithms (WDI_CIPHER_ALGORITHM) */
 #define O1W_CIPHER_NONE           0x00U

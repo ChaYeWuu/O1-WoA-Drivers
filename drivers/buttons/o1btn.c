@@ -40,7 +40,7 @@
 
 #include "o1btn_ioctl.h"
 
-#if !defined(O1BTN_TARGET_JINGHU) && !defined(O1BTN_TARGET_DIJUN)
+#if !defined(O1BTN_TARGET_JINGHU) && !defined(O1BTN_TARGET_DIJUN) && !defined(O1BTN_TARGET_VIOLIN)
 #define O1BTN_TARGET_JINGHU 1
 #endif
 
@@ -50,6 +50,12 @@
 #define O1BTN_PROD_WSTR        L"Xiaomi 15S Pro Physical Buttons (XRING O1)"
 #define O1BTN_SERIAL_WSTR      L"XRNG0B01-DIJUN"
 #define O1BTN_TAG_STR          "dijun"
+#elif defined(O1BTN_TARGET_VIOLIN) && O1BTN_TARGET_VIOLIN
+#define O1BTN_TARGET_ID        O1BTN_TARGET_ID_VIOLIN
+#define O1BTN_HID_PID          0x0B03u
+#define O1BTN_PROD_WSTR        L"Xiaomi Pad 7S Pro Physical Buttons (XRING O1)"
+#define O1BTN_SERIAL_WSTR      L"XRNG0B01-VIOLIN"
+#define O1BTN_TAG_STR          "violin"
 #else
 #define O1BTN_TARGET_ID        O1BTN_TARGET_ID_JINGHU
 #define O1BTN_HID_PID          0x0B01u

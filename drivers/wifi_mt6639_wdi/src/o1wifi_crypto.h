@@ -9,11 +9,23 @@
 #include <stdint.h>
 
 typedef struct _O1_RSN_CAPS {
-    uint8_t group_cipher;
-    uint8_t has_ccmp;
-    uint8_t has_psk;
-    uint8_t has_psk_256;
-    uint8_t has_sae;
+    uint8_t  group_cipher;       /* 2=TKIP, 4=CCMP, 8=GCMP-128, 9=GCMP-256 */
+    uint8_t  has_ccmp;           /* pairwise CCMP-128 (00-0F-AC:04) */
+    uint8_t  has_tkip;           /* pairwise TKIP (00-0F-AC:02) */
+    uint8_t  has_gcmp;           /* pairwise GCMP-128 (00-0F-AC:08) */
+    uint8_t  has_gcmp_256;       /* pairwise GCMP-256 (00-0F-AC:09) */
+    uint8_t  has_8021x;          /* AKM 00-0F-AC:01 (WPA2-Enterprise 802.1X) */
+    uint8_t  has_psk;            /* AKM 00-0F-AC:02 (WPA2-PSK) */
+    uint8_t  has_ft_8021x;       /* AKM 00-0F-AC:03 (FT-802.1X) */
+    uint8_t  has_ft_psk;         /* AKM 00-0F-AC:04 (FT-PSK) */
+    uint8_t  has_8021x_256;      /* AKM 00-0F-AC:05 (802.1X-SHA256) */
+    uint8_t  has_psk_256;        /* AKM 00-0F-AC:06 (PSK-SHA256) */
+    uint8_t  has_sae;            /* AKM 00-0F-AC:08 (WPA3-SAE) */
+    uint8_t  has_ft_sae;         /* AKM 00-0F-AC:09 (FT-SAE) */
+    uint8_t  has_suiteb;         /* AKM 00-0F-AC:0B / 0C / 0D (Suite-B / 192) */
+    uint8_t  has_owe;            /* AKM 00-0F-AC:12 (OWE) */
+    uint8_t  mgmt_cipher;        /* Group mgmt cipher: 6=BIP-CMAC-128, 11=GMAC-128, 12=GMAC-256, 13=CMAC-256 */
+    uint16_t rsn_caps;           /* Raw 2-byte RSN Capabilities (bit6=MFPR 0x0040, bit7=MFPC 0x0080) */
 } O1_RSN_CAPS;
 
 static void o1_sec_zero(void *ptr, size_t len)
@@ -357,7 +369,13 @@ static int o1_wpa2_parse_rsn_ie(const uint8_t *body, size_t len, O1_RSN_CAPS *ou
     uint16_t pw_cnt = (uint16_t)(body[p] | ((uint16_t)body[p + 1u] << 8)); p += 2u;
     if (p + (size_t)pw_cnt * 4u > len) return 0;
     for (uint16_t i = 0; i < pw_cnt; ++i) {
-        if (o1_memcmp_c(body + p, oui, 3u) == 0 && body[p + 3u] == 4u) out->has_ccmp = 1;
+        if (o1_memcmp_c(body + p, oui, 3u) == 0) {
+            uint8_t st = body[p + 3u];
+            if (st == 2u) out->has_tkip = 1;
+            else if (st == 4u) out->has_ccmp = 1;
+            else if (st == 8u) out->has_gcmp = 1;
+            else if (st == 9u) out->has_gcmp_256 = 1;
+        }
         p += 4u;
     }
     if (p + 2u > len) return 1;
@@ -365,11 +383,33 @@ static int o1_wpa2_parse_rsn_ie(const uint8_t *body, size_t len, O1_RSN_CAPS *ou
     if (p + (size_t)akm_cnt * 4u > len) return 0;
     for (uint16_t i = 0; i < akm_cnt; ++i) {
         if (o1_memcmp_c(body + p, oui, 3u) == 0) {
-            if (body[p + 3u] == 2u) out->has_psk = 1;
-            else if (body[p + 3u] == 6u) out->has_psk_256 = 1;
-            else if (body[p + 3u] == 8u) out->has_sae = 1;
+            uint8_t akm = body[p + 3u];
+            if (akm == 1u) out->has_8021x = 1;
+            else if (akm == 2u) out->has_psk = 1;
+            else if (akm == 3u) out->has_ft_8021x = 1;
+            else if (akm == 4u) out->has_ft_psk = 1;
+            else if (akm == 5u) out->has_8021x_256 = 1;
+            else if (akm == 6u) out->has_psk_256 = 1;
+            else if (akm == 8u) out->has_sae = 1;
+            else if (akm == 9u) out->has_ft_sae = 1;
+            else if (akm == 11u || akm == 12u || akm == 13u) out->has_suiteb = 1;
+            else if (akm == 18u) out->has_owe = 1;
         }
         p += 4u;
+    }
+    if (p + 2u <= len) {
+        out->rsn_caps = (uint16_t)(body[p] | ((uint16_t)body[p + 1u] << 8));
+        p += 2u;
+    }
+    if (p + 2u <= len) {
+        uint16_t pmkid_cnt = (uint16_t)(body[p] | ((uint16_t)body[p + 1u] << 8));
+        p += 2u;
+        if ((size_t)pmkid_cnt * 16u <= len - p) {
+            p += (size_t)pmkid_cnt * 16u;
+            if (p + 4u <= len && o1_memcmp_c(body + p, oui, 3u) == 0) {
+                out->mgmt_cipher = body[p + 3u];
+            }
+        }
     }
     return 1;
 }

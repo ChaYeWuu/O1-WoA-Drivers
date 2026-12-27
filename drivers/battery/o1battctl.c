@@ -146,6 +146,7 @@ static int parse_args(const WCHAR *cmd, WCHAR args[12][48]) {
 static const char *board_name(uint32_t id) {
     if (id == O1BATT_BOARD_JINGHU) return "jinghu (Xiaomi Pad 7 Ultra, O80)";
     if (id == O1BATT_BOARD_DIJUN)  return "dijun (Xiaomi 15S Pro, O2S)";
+    if (id == O1BATT_BOARD_VIOLIN) return "violin (Xiaomi Pad 7S Pro, O81A)";
     return "unknown";
 }
 
@@ -241,12 +242,29 @@ static void print_diag(const O1BATT_DIAG_INFO *d) {
     out_str(" v="); out_u32(d->fg_slave_mv); out_str("mV i="); out_i32(d->fg_slave_ma);
     out_str("mA soc="); out_u32(d->fg_slave_soc); out_str("%\r\n");
     out_str("  SC6601A Regs  : ID="); out_hex(d->sc_dev_id, 2U);
+    out_str(" OVP="); out_hex(d->sc_reg_ovp, 2U);
     out_str(" HK="); out_hex(d->sc_hk_stat, 2U);
+    out_str(" HK2="); out_hex(d->sc_reg_hk_ctrl2, 2U);
+    out_str(" ADC="); out_hex(d->sc_reg_adc_ctrl, 2U);
     out_str(" S0="); out_hex(d->sc_chg_stat0, 2U);
     out_str(" S1="); out_hex(d->sc_chg_stat1, 2U);
+    out_str(" VINDPM="); out_hex(d->sc_reg_vindpm, 2U);
     out_str(" ICL="); out_hex(d->sc_reg_iindpm, 2U);
     out_str(" ICHG="); out_hex(d->sc_reg_ichg, 2U);
-    out_str(" CTRL="); out_hex(d->sc_reg_chg_ctrl, 2U); out_str("\r\n");
+    out_str(" CTRL="); out_hex(d->sc_reg_chg_ctrl, 2U);
+    out_str(" FLT="); out_hex(d->sc_chg_fault, 4U); out_str("\r\n");
+    out_str("  SC8585 @0x6E  : ID="); out_hex(d->sc8585_dev_id, 2U);
+    out_str(" UOVP="); out_hex(d->sc8585_usb_ovp, 2U);
+    out_str(" BOVP="); out_hex(d->sc8585_bus_out_ovp, 2U);
+    out_str(" CTRL1="); out_hex(d->sc8585_ctrl1, 2U);
+    out_str(" OVPSTAT="); out_hex(d->sc8585_ovpgate_stat, 2U);
+    out_str(" ovp14="); out_u32(d->ovp14_verified);
+    out_str(" GPIO[210/212/229/107/119]=");
+    out_u32((d->gpio_raw_bits >> 0) & 1U); out_str("/");
+    out_u32((d->gpio_raw_bits >> 1) & 1U); out_str("/");
+    out_u32((d->gpio_raw_bits >> 2) & 1U); out_str("/");
+    out_u32((d->gpio_raw_bits >> 3) & 1U); out_str("/");
+    out_u32((d->gpio_raw_bits >> 4) & 1U); out_str("\r\n");
     out_str("  TCPC @0x62    : VID="); out_hex(d->tcpc_vid, 4U);
     out_str(" PID="); out_hex(d->tcpc_pid, 4U);
     out_str(" ROLE="); out_hex(d->tcpc_role_ctrl, 2U);
