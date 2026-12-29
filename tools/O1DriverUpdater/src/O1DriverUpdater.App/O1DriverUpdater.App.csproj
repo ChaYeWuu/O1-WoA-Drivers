@@ -9,7 +9,7 @@
     <AssemblyName>O1DriverUpdater</AssemblyName>
     <RootNamespace>O1DriverUpdater.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.0.0</Version>
+    <Version>1.2.1</Version>
     <Product>O1 驱动更新工具</Product>
     <Authors>ayyy7128</Authors>
     <Description>小米玄戒 XRING O1 Windows 11 ARM64 驱动在线更新与本地导入安装工具</Description>

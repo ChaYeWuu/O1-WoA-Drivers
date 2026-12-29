@@ -28,8 +28,7 @@ function Publish-Target([string]$rid, [string]$outName) {
 }
 
 $sums = @()
-$sums += Publish-Target 'win-arm64' 'O1DriverUpdater-v1.2.0-arm64.exe'
-$sums += Publish-Target 'win-x64'   'O1DriverUpdater-v1.2.0-x64.exe'
+$sums += Publish-Target 'win-arm64' 'O1DriverUpdater-v1.2.1-arm64.exe'
 
 $sumFile = Join-Path $relDir 'SHA256SUMS.txt'
 [System.IO.File]::WriteAllLines($sumFile, $sums, [System.Text.UTF8Encoding]::new($false))

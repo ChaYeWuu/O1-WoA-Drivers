@@ -5,7 +5,7 @@ namespace O1DriverUpdater.Core;
 public static class AppConstants
 {
     public const string AppName = "O1 驱动更新工具";
-    public const string AppVersion = "1.2.0";
+    public const string AppVersion = "1.2.1";
     public const string DefaultOwner = "ayyy7128";
     public const string DefaultRepo = "O1-WoA-Drivers";
     public const string DriverPackSchema = "o1_woa_driverpack_v1";
@@ -80,6 +80,30 @@ public static class AppConstants
                     WinDest = $"Windows/O1Drivers/o1audio/fw/{f}",
                     RequiredBy = ["o1audio"],
                     Note = f == "crus_calr.bin" ? "本机 8 扬声器 ReDC 校准" : "Cirrus Halo DSP 音频固件"
+                });
+            }
+        }
+        if (dev == "dijun")
+        {
+            foreach (var (file, opt, note) in new (string, bool, string)[]
+            {
+                ("cs35l43-dsp1-spk-prot.wmfw", false, "Cirrus CS35L43 Halo DSP 固件"),
+                ("B-cs35l43-dsp1-spk-prot.bin", false, "dijun 底部扬声器 CS35L43 调音"),
+                ("T-cs35l43-dsp1-spk-prot.bin", false, "dijun 顶部扬声器 CS35L43 调音"),
+                ("B-cs35l43-delta-music-spk-prot.bin", true, "dijun 底部扬声器音乐增量调音"),
+                ("T-cs35l43-delta-music-spk-prot.bin", true, "dijun 顶部扬声器音乐增量调音"),
+                ("crus_calr.bin", true, "本机出厂扬声器 ReDC 校准"),
+            })
+            {
+                string src = file == "crus_calr.bin" ? "/mnt/vendor/persist/audio/crus_calr.bin" : $"/odm/firmware/{file}";
+                list.Add(new()
+                {
+                    Id = Path.GetFileNameWithoutExtension(file).Replace('.', '_'),
+                    AndroidSrc = src,
+                    WinDest = $"Windows/O1Drivers/o1audio/fw/{file}",
+                    RequiredBy = ["o1audio"],
+                    Optional = opt,
+                    Note = note
                 });
             }
         }

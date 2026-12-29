@@ -422,9 +422,9 @@ public sealed class DriverInstaller
 
         log($"--- 安装驱动：{drv.DisplayName}（包版本={drv.PackageVersion}，本机={(string.IsNullOrEmpty(drv.InstalledVersion) ? "未装" : drv.InstalledVersion)}）---");
 
-        // 特殊：jinghu o1audio 自动补齐 Halo DSP 固件（若 O1DriversPack\o1audio_fw 中存在）并做完整性提醒
+        // 特殊：按目标机型补齐并核验 Halo DSP 音频固件（jinghu 8 扬 / dijun 2 扬；violin 无需外部 Halo 文件）
         if (lowRel.Contains("o1audio"))
-            EnsureAudioHaloFirmware(summary, log);
+            EnsureAudioHaloFirmware(pack, summary, log);
 
         // 补齐外部闭源 .bin 固件（从本机 System32\drivers / O1DriversPack\firmware 复制到临时 INF 目录）
         var fwStage = InfParser.StageExternalFirmware(infPath, _paths.FirmwareSearchDirs, log);
@@ -516,11 +516,12 @@ public sealed class DriverInstaller
         }
     }
 
-    private void EnsureAudioHaloFirmware(InstallSummary summary, Action<string> log)
+    private void EnsureAudioHaloFirmware(LoadedDriverPack pack, InstallSummary summary, Action<string> log)
     {
+        var dev = (pack.TargetDevice ?? "").Trim().ToLowerInvariant();
         string dstDir = Path.Combine(_paths.WindowsDir, "O1Drivers", "o1audio", "fw");
         string backupFwDir = Path.Combine(_paths.O1DriversPackDir, "o1audio_fw");
-        if (Directory.Exists(backupFwDir))
+        if (Directory.Exists(backupFwDir) && (dev is "jinghu" or "dijun"))
         {
             Directory.CreateDirectory(dstDir);
             foreach (var f in Directory.EnumerateFiles(backupFwDir))
@@ -531,18 +532,51 @@ public sealed class DriverInstaller
             }
         }
 
-        var missing = AppConstants.AudioHaloFirmwareFiles
+        // 优先依据驱动包声明式 device_firmware 核对当前机型必需的 o1audio 固件，避免跨机型误报
+        List<string> expectedNames;
+        if (pack.HasDeclaredDeviceFirmware)
+        {
+            expectedNames = pack.DeviceFirmware
+                .Where(fw => !fw.Optional
+                             && fw.WinDest.StartsWith("Windows/O1Drivers/o1audio/fw/", StringComparison.OrdinalIgnoreCase)
+                             && EspFirmwareBridge.FirmwareAppliesToSelection(fw, ["o1audio"]))
+                .Select(fw => Path.GetFileName(fw.WinDest))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        else if (dev == "jinghu")
+        {
+            expectedNames = [.. AppConstants.AudioHaloFirmwareFiles];
+        }
+        else if (dev == "dijun")
+        {
+            expectedNames =
+            [
+                "cs35l43-dsp1-spk-prot.wmfw",
+                "B-cs35l43-dsp1-spk-prot.bin",
+                "T-cs35l43-dsp1-spk-prot.bin"
+            ];
+        }
+        else
+        {
+            return; // violin 等无需外部 Halo DSP 文件的机型不提示缺失
+        }
+
+        if (expectedNames.Count == 0)
+            return;
+
+        var missing = expectedNames
             .Where(name => !File.Exists(Path.Combine(dstDir, name)))
             .ToList();
         if (missing.Count > 0)
         {
-            string msg = $"o1audio 检测到 {dstDir} 缺少 {missing.Count}/15 个 Halo DSP 固件/校准文件（如 {missing[0]}），音频需补齐后才可发声";
+            string msg = $"o1audio ({dev}) 检测到 {dstDir} 缺少 {missing.Count}/{expectedNames.Count} 个必需 Halo DSP 固件（如 {missing[0]}），音频需通过 Android KSU 模块提取补齐后才可发声";
             log($"  ⚠ {msg}");
             summary.Warnings.Add(msg);
         }
         else
         {
-            log($"  ✓ 已检测到全部 15 个 Halo DSP 音频固件与 ReDC 校准文件");
+            log($"  ✓ 已检测到全部 {expectedNames.Count} 个 {dev} Halo DSP 必需音频固件");
         }
     }
 

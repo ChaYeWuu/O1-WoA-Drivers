@@ -22,7 +22,7 @@
 | **音频链路 (原生 PortCls WaveRT + DSP)** | `drivers/audio/` (`o1audio v1.0.4.1` + `o1audioctl`, `jinghu`/`dijun`)<br>`drivers/audio_violin/` (`o1audio v1.0.1.1` + `o1audioctl`, `violin`) | `XRNG0A01` | ✅ 8 扬声器原生外放实机全通 | ✅ 双扬声器 2× CS35L43 + Halo DSP 实机全通 | ✅ 6 扬声器 WaveRT + Topology 实机全通 | 纯 C 零 WDF 实现 Windows 原生 `portcls.sys` WaveRT 音频栈 + ADSP 邮箱直通：`jinghu` 为 8 颗 Cirrus Halo DSP（4× CS35L43 + 4× CS35L45，需提取 15 个固件/校准文件至 `C:\Windows\O1Drivers\o1audio\fw\`）；`dijun` (`v1.0.4.1`) 实机验证双扬声器 2× CS35L43 + Halo DSP 零欠载并修复破音；`violin` (`v1.0.1.1`) 为 HiFi5 ADSP + TDM7/TDM8 + 6× CS35L43 原生 WaveRT + Topology 驱动（含感知音量曲线、-15 dB 防烧天花板与 D3 休眠自动静音） |
 | **NPU (XRING HPC/VDSP)** | `drivers/npu_hpc/` (`o1npu v1.0.1.1` + `o1npuctl`) | `XRNG0400` | ⚠️ 安全遥测已通（无算力栈） | ⚠️ 安全遥测已通（无算力栈） | ⏳ 待单测 | 设备管理器归类“神经处理器 (`ComputeAccelerator`)”，Stage 1..3 只读遥测 0-SEA 稳定启动；**已知限制：暂未实现 MCDM/推理执行栈** |
 | **PMIC RTC & 温控遥测** | `drivers/rtc_thermal/` (`o1rtctherm` + `o1rtcthermctl`) | `XRNG0C01` | ⏳ 待单测 | ✅ 已实机验证 | ⏳ 待单测 | `dijun` 实机稳定采集温度与 CPU 频率（`36~42°C`）无崩溃，已加固 SPMI 互斥锁 |
-| **自动安装服务、签名工具与 Windows 驱动更新工具** | `tools/` (`o1drvsvc.c`, `o1_cat_signer.py`, `tools/O1DriverUpdater/`) | — | ✅ 已实机验证 | ✅ 已实机验证 | ✅ 已实机验证 | 纯 Python 生成并签名 `.cat` 目录文件；SYSTEM 服务自动导入证书并 `pnputil` 安装驱动；内置 **O1DriverUpdater (v1.2.0)** Windows 桌面图形化驱动更新工具（支持 GitHub Release 自动检查/多国内镜像回退/离线导入驱动包、机型强校验、ESP 固件自动交接同步、防误装 `storufs.sys` 门禁） |
+| **自动安装服务、签名工具与 Windows 驱动更新工具** | `tools/` (`o1drvsvc.c`, `o1_cat_signer.py`, `tools/O1DriverUpdater/`) | — | ✅ 已实机验证 | ✅ 已实机验证 | ✅ 已实机验证 | 纯 Python 生成并签名 `.cat` 目录文件；SYSTEM 服务自动导入证书并 `pnputil` 安装驱动；内置 **O1DriverUpdater (v1.2.1)** Windows ARM64 图形化驱动更新工具（支持 GitHub Release 自动检查/多国内镜像回退/离线导入驱动包、机型强校验、ESP 固件自动交接吸收与自动清理、防误装 `storufs.sys` 门禁） |
 
 ## 暂未合入（开发中 / 半成品）模块清单
 

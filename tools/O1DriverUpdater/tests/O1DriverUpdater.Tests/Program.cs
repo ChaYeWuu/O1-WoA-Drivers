@@ -258,7 +258,7 @@ RunTest("DriverInstaller_Filters_Unsafe_Offline_Registry_Sections", () =>
     Assert(!filtered.Contains("OOBE"), "strips OOBE");
 });
 
-// ---------------------------------------------------------------- Test 8: Optional real v0.2.0 driver pack validation across all 3 devices (set O1_REAL_PACK_ZIP)
+// ---------------------------------------------------------------- Test 8: Real v0.2.0 driver pack validation across all 3 devices
 string RealV020Pack = Environment.GetEnvironmentVariable("O1_REAL_PACK_ZIP") ?? "";
 if (!string.IsNullOrWhiteSpace(RealV020Pack) && File.Exists(RealV020Pack))
 {
@@ -462,14 +462,20 @@ RunTest("EspFirmwareBridge_Declarative_Request_And_Absorb_Roundtrip", () =>
         var badRes = EspFirmwareBridge.AbsorbExtractedFirmware(paths, runner);
         Assert(badRes.AbsorbedCount == 0 && badRes.Warnings.Count > 0, "rejects mismatched SHA-256");
 
-        // 正确 SHA-256：自动吸收到 Windows\O1Drivers\o1audio\fw\ 与 O1DriversPack 缓存，并清理 request
+        // 正确 SHA-256：自动吸收到 Windows\O1Drivers\o1audio\fw\ 与 O1DriversPack 缓存，并彻底清理 ESP 中转文件与目录
+        string doneListPath = Path.Combine(paths.EspOverrideRoot!, "O1Firmware", "done.list");
+        File.WriteAllText(doneListPath, "# o1_firmware_done_v1\n");
         File.WriteAllText(donePath, $"{{\"schema\":\"o1_firmware_done_v1\",\"ok_count\":1,\"items\":[{{\"id\":\"violin_spk_dsp\",\"status\":\"OK\",\"win_dest\":\"Windows/O1Drivers/o1audio/fw/cs35l43-dsp1-spk-prot.wmfw\",\"bytes\":8,\"sha256\":\"{goodSha}\"}}]}}");
         var okRes = EspFirmwareBridge.AbsorbExtractedFirmware(paths, runner);
         Assert(okRes.AbsorbedCount == 1, "absorbs valid firmware");
         string finalWin = Path.Combine(paths.WindowsDir, "O1Drivers", "o1audio", "fw", "cs35l43-dsp1-spk-prot.wmfw");
         Assert(File.Exists(finalWin) && File.ReadAllBytes(finalWin).SequenceEqual(payload), "final windows firmware byte-identical");
         Assert(File.Exists(Path.Combine(paths.O1DriversPackDir, "o1audio_fw", "cs35l43-dsp1-spk-prot.wmfw")), "cached to O1DriversPack");
+        Assert(!File.Exists(stagedPath), "ESP staged firmware file deleted after verified absorb");
+        Assert(!File.Exists(donePath) && !File.Exists(doneListPath), "done.json and done.list deleted after absorb");
         Assert(!File.Exists(reqJson) && !File.Exists(reqList), "request cleaned after absorb");
+        Assert(!Directory.Exists(Path.Combine(paths.EspOverrideRoot!, "O1Firmware")), "empty O1Firmware dir removed from ESP");
+        Assert(EspFirmwareBridge.AbsorbExtractedFirmware(paths, runner).AbsorbedCount == 0, "second absorb is a clean no-op");
         Assert(EspFirmwareBridge.FindMissingFirmware(pack, ["drivers/o1audio_violin/o1audio.inf"], paths).Count == 0, "no longer missing");
     }
     finally { Directory.Delete(tmp, true); }

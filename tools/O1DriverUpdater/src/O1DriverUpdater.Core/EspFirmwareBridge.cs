@@ -193,6 +193,7 @@ public static class EspFirmwareBridge
                     return result;
 
                 bool anyPendingMissing = false;
+                bool anyAbsorbFailure = false;
                 foreach (var it in done.Items)
                 {
                     if (!string.Equals(it.Status, "OK", StringComparison.OrdinalIgnoreCase))
@@ -210,6 +211,7 @@ public static class EspFirmwareBridge
                     catch (Exception ex)
                     {
                         result.Warnings.Add($"跳过非法 ESP 固件目标 {it.WinDest}：{ex.Message}");
+                        anyAbsorbFailure = true;
                         continue;
                     }
 
@@ -226,6 +228,7 @@ public static class EspFirmwareBridge
                         && !string.Equals(actualSha, it.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
                         result.Warnings.Add($"ESP 固件 SHA-256 校验失败，已拒绝导入：{winDest}");
+                        anyAbsorbFailure = true;
                         continue;
                     }
 
@@ -246,16 +249,40 @@ public static class EspFirmwareBridge
                     }
                     catch { }
 
+                    // 写入并回读校验通过后立即删除 ESP 上的暂存固件副本，避免长期占用 ESP 分区
+                    try
+                    {
+                        File.Delete(srcPath);
+                        PruneEmptyDirectories(Path.GetDirectoryName(srcPath), fwRoot);
+                    }
+                    catch { }
+
                     result.AbsorbedCount++;
                     result.AbsorbedFiles.Add(winDest);
-                    log?.Invoke($"  ✓ 已从 ESP 自动吸收固件：{winDest}（SHA-256={actualSha[..16]}…）");
+                    log?.Invoke($"  ✓ 已从 ESP 自动吸收固件并清理暂存：{winDest}（SHA-256={actualSha[..16]}…）");
                 }
 
-                // 若本次提取条目均已吸收完毕，清理 ESP 上的旧请求，避免 Android 端重复提示
-                if (result.AbsorbedCount > 0 && !anyPendingMissing)
+                // 若本次所有提取条目均已校验吸收完毕，彻底清理 ESP:\O1Firmware 下的中转清单、完成标记与空目录
+                if (result.AbsorbedCount > 0 && !anyPendingMissing && !anyAbsorbFailure)
                 {
-                    try { File.Delete(Path.Combine(fwRoot, "request.json")); } catch { }
-                    try { File.Delete(Path.Combine(fwRoot, "request.list")); } catch { }
+                    foreach (var metaFile in new[] { "request.json", "request.list", "done.json", "done.list" })
+                    {
+                        try
+                        {
+                            string p = Path.Combine(fwRoot, metaFile);
+                            if (File.Exists(p)) File.Delete(p);
+                        }
+                        catch { }
+                    }
+                    try
+                    {
+                        if (Directory.Exists(filesRoot) && !Directory.EnumerateFileSystemEntries(filesRoot).Any())
+                            Directory.Delete(filesRoot, recursive: false);
+                        if (Directory.Exists(fwRoot) && !Directory.EnumerateFileSystemEntries(fwRoot).Any())
+                            Directory.Delete(fwRoot, recursive: false);
+                    }
+                    catch { }
+                    log?.Invoke("  ✓ 已清理 ESP:\\O1Firmware 临时中转文件与目录，不残留 ESP 占用");
                 }
 
                 return result;
@@ -334,6 +361,23 @@ public static class EspFirmwareBridge
             log?.Invoke($"✓ 已将 {safeItems.Count} 项缺失固件请求写入 ESP:\\O1Firmware\\request.json 与 request.list");
             return true;
         }, log);
+    }
+
+    private static void PruneEmptyDirectories(string? startDir, string stopAtDir)
+    {
+        if (string.IsNullOrWhiteSpace(startDir))
+            return;
+        string stopFull = Path.GetFullPath(stopAtDir).TrimEnd(Path.DirectorySeparatorChar);
+        string? cur = Path.GetFullPath(startDir).TrimEnd(Path.DirectorySeparatorChar);
+        while (!string.IsNullOrEmpty(cur)
+               && !string.Equals(cur, stopFull, StringComparison.OrdinalIgnoreCase)
+               && cur.StartsWith(stopFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Directory.Exists(cur) || Directory.EnumerateFileSystemEntries(cur).Any())
+                break;
+            Directory.Delete(cur, recursive: false);
+            cur = Path.GetDirectoryName(cur);
+        }
     }
 
     private static string ComputeSha256(string path)
