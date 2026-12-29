@@ -464,19 +464,46 @@ def apply_mesa_patches():
             fp.write_text(t, encoding="utf-8")
             print(f"  [CLEAN] {rel} (os_mman.h handles os_munmap)")
 
-    # Patch panvk_device.c / panvk_vX_device.c if they call dup(drm_fd) or close(drm_fd)
+    # Patch panvk_device.c / panvk_vX_device.c so Win32 virtual fds (O1GPU_FD_BASE)
+    # are never passed to CRT _dup() via os_dupfd_cloexec().
+    # Mesa <=26.3.1 used pdev->kmod.dev->fd; Mesa 26.3.2+ uses physical_device->kmod.dev->fd.
+    dupfd_re = re.compile(
+        r"os_dupfd_cloexec\(\s*((?:pdev|physical_device)->kmod\.dev->fd)\s*\)"
+    )
+    dupfd_residual_re = re.compile(r"os_dupfd_cloexec\s*\([^)]*kmod\.dev->fd\s*\)")
+    dupfd_total_hits = 0
     for rel in ["src/panfrost/vulkan/panvk_vX_device.c", "src/panfrost/vulkan/panvk_physical_device.c"]:
         fp = MESA / rel
         if not fp.exists():
             continue
         t = fp.read_text(encoding="utf-8")
-        if "O1GPU_WIN32_DUPFD" not in t and "os_dupfd_cloexec" in t:
-            t = "/* O1GPU_WIN32_DUPFD */\n" + t.replace(
-                "os_dupfd_cloexec(pdev->kmod.dev->fd)",
-                "pdev->kmod.dev->fd",
+        if "os_dupfd_cloexec" not in t:
+            continue
+        new_t, count = dupfd_re.subn(r"\1", t)
+        if count == 0:
+            if dupfd_residual_re.search(t):
+                raise RuntimeError(
+                    f"O1GPU_WIN32_DUPFD failed to match os_dupfd_cloexec(...->kmod.dev->fd) in {rel}; "
+                    "refusing to write marker so CRT _dup() crash (0xC0000409) cannot silently slip through."
+                )
+            continue
+        if dupfd_residual_re.search(new_t):
+            raise RuntimeError(
+                f"Residual os_dupfd_cloexec(...->kmod.dev->fd) call still present in {rel} after patching"
             )
-            fp.write_text(t, encoding="utf-8")
-            print(f"  [PATCH] {rel} (os_dupfd_cloexec -> pass-through fd)")
+        if "O1GPU_WIN32_DUPFD" not in new_t:
+            new_t = "/* O1GPU_WIN32_DUPFD */\n" + new_t
+        fp.write_text(new_t, encoding="utf-8")
+        dupfd_total_hits += count
+        print(f"  [PATCH] {rel} (os_dupfd_cloexec -> pass-through fd, {count} site(s))")
+    if dupfd_total_hits == 0:
+        # Already patched on an earlier run: still assert zero residual kmod.dev->fd dup calls
+        for rel in ["src/panfrost/vulkan/panvk_vX_device.c", "src/panfrost/vulkan/panvk_physical_device.c"]:
+            fp = MESA / rel
+            if fp.exists() and dupfd_residual_re.search(fp.read_text(encoding="utf-8")):
+                raise RuntimeError(
+                    f"Residual unpatched os_dupfd_cloexec(...->kmod.dev->fd) found in {rel}"
+                )
 
 
 def write_cross_file() -> Path:
