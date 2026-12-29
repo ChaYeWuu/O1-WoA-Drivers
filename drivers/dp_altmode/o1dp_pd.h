@@ -171,6 +171,17 @@ typedef struct {
     uint32_t peer_dp_status_vdo;
     uint32_t tx_count;
     uint32_t rx_count;
+    uint32_t tx_ok_count;
+    uint32_t tx_fail_count;
+    uint16_t last_alert;
+    uint8_t  init_role;
+    uint8_t  rx_detect_val;
+    uint8_t  reg90_pre;
+    uint8_t  reg90_post;
+    uint8_t  reg19_val;
+    uint8_t  reg1c_val;
+    uint8_t  reg93_val;
+    uint8_t  polarity_flipped;
 } O1PdState;
 
 /* ---- Low-level register helpers ---- */
@@ -225,13 +236,38 @@ static inline O1PdStatus o1pd_init_tcpc(const O1PdOps *ops, O1PdState *st, int s
     O1PdStatus rc = o1pd_probe(ops, st);
     if (rc != O1PD_OK) return rc;
 
+    uint8_t orig_role = 0u, orig_cc = st->cc_status, orig_rxdet = 0u;
+    uint8_t r90 = 0u, r1c = 0u, r93 = 0u;
+    (void)o1pd_rd8(ops, O1PD_REG_ROLE_CTRL, &orig_role);
+    (void)o1pd_rd8(ops, O1PD_REG_RX_DETECT, &orig_rxdet);
+    (void)o1pd_rd8(ops, O1PD_REG_SC_VEND_CTRL, &r90);
+    (void)o1pd_rd8(ops, O1PD_REG_PWR_CTRL, &r1c);
+    (void)o1pd_rd8(ops, 0x93u, &r93);
+    st->init_role     = orig_role;
+    st->rx_detect_val = orig_rxdet;
+    st->reg90_pre     = r90;
+    st->reg1c_val     = r1c;
+    st->reg93_val     = r93;
+    int already_attached = (!sw_reset && (orig_cc & 0x20u) == 0u && (orig_cc & 0x0Fu) != 0u) ? 1 : 0;
+
     if (sw_reset) {
         if (o1pd_wr8(ops, O1PD_REG_TCPC_CTRL, 0x01u) != 0 ||
             o1pd_wr8(ops, O1PD_REG_SC_SW_RESET, 0x01u) != 0) {
             return O1PD_ERR_I2C;
         }
         ops->delay_us(ops->ctx, 2000u);
+        (void)o1pd_rd8(ops, O1PD_REG_SC_VEND_CTRL, &r90);
     }
+
+    /* CRITICAL (verified from dijun tcpc_sc660x.ko sc660x_set_low_power_mode):
+     * Exit SC6601A Low Power Mode (clear reg 0x90 bit 3 = LPM_EN) so the internal
+     * BMC oscillator/PHY is awake before transmitting any USB-PD SOP packets! */
+    if ((r90 & 0x08u) != 0u) {
+        r90 &= (uint8_t)~0x08u;
+        (void)o1pd_wr8(ops, O1PD_REG_SC_VEND_CTRL, r90);
+        ops->delay_us(ops->ctx, 2000u);
+    }
+    (void)o1pd_rd8(ops, O1PD_REG_SC_VEND_CTRL, &st->reg90_post);
 
     /* subpmic_pd_hw_init timing params */
     uint8_t disc[2] = { 0x00u, 0x64u };
@@ -240,9 +276,14 @@ static inline O1PdStatus o1pd_init_tcpc(const O1PdOps *ops, O1PdState *st, int s
         return O1PD_ERR_I2C;
     }
 
+    /* Non-destructive init: NEVER overwrite ROLE_CTRL with 0x0A while already attached
+     * (doing so drops CC on a live OTG Source/Rd dongle and triggers o1batt to cut 5V VBUS!). */
+    if (!already_attached) {
+        if (o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, 0x0Au) != 0) return O1PD_ERR_I2C;
+    }
+
     /* sc660x_tcpc_init exact sequence */
-    if (o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, 0x0Au) != 0 ||           /* Rd/Rd */
-        o1pd_wr8(ops, O1PD_REG_COMMAND, O1PD_CMD_ENABLE_VBUS_DET) != 0 ||
+    if (o1pd_wr8(ops, O1PD_REG_COMMAND, O1PD_CMD_ENABLE_VBUS_DET) != 0 ||
         o1pd_wr8(ops, O1PD_REG_SC_VEND_A2, 0x04u) != 0 ||
         o1pd_wr16(ops, O1PD_REG_SC_DRP_DUTY, 0x014Au) != 0 ||
         o1pd_wr16(ops, O1PD_REG_ALERT, 0xFFFFu) != 0 ||
@@ -256,7 +297,7 @@ static inline O1PdStatus o1pd_init_tcpc(const O1PdOps *ops, O1PdState *st, int s
         return O1PD_ERR_I2C;
     }
     ops->delay_us(ops->ctx, 1000u);
-    st->spec_rev = 2u; /* Start with PD 3.0, mirror peer if PD 2.0 */
+    st->spec_rev = 1u; /* Start with universally compatible PD 2.0, auto-upgrade if peer sends PD 3.0 */
     st->msg_id   = 0u;
     return O1PD_OK;
 }
@@ -273,17 +314,39 @@ static inline void o1pd_decode_cc(uint8_t role_ctrl, uint8_t cc_status, uint8_t 
     *cc2_out = c2;
 }
 
+/* TCPCI Rev 2.0 Table 4-16: classify Sink (PC/charger Rp peer) vs Source (Rd peer) */
+static inline int o1pd_cc_is_sink(uint8_t role_ctrl, uint8_t cc_status) {
+    if ((role_ctrl & 0x40u) != 0u) {
+        return (cc_status & 0x10u) ? 1 : 0;
+    }
+    if ((role_ctrl & 0x0Fu) == 0x0Au) return 1;
+    if ((role_ctrl & 0x0Fu) == 0x05u) return 0;
+    return (cc_status & 0x10u) ? 1 : 0;
+}
+
+/* Return 1 only when peer presents Rd (unpowered C-to-DP cable / bus-powered adapter) in Source role */
+static inline int o1pd_cc_is_source_rd(uint8_t role_ctrl, uint8_t cc_status) {
+    if ((cc_status & 0x20u) != 0u) return 0; /* LOOKING4CONNECTION */
+    if (o1pd_cc_is_sink(role_ctrl, cc_status)) return 0;
+    uint8_t c1 = 0u, c2 = 0u;
+    o1pd_decode_cc(role_ctrl, cc_status, &c1, &c2);
+    return (c1 == 2u || c2 == 2u) ? 1 : 0;
+}
+
 /* Detect Type-C plug orientation & initial role (supports BOTH Rp Source monitors and Rd Sink monitors/adapters) */
 static inline O1PdStatus o1pd_detect_connection(const O1PdOps *ops, O1PdState *st) {
-    uint8_t cc = 0, pwr = 0, role = 0x0Au;
-    if (o1pd_rd8(ops, O1PD_REG_CC_STATUS, &cc) != 0 ||
+    uint8_t cc = 0, pwr = 0, role = 0;
+    if (o1pd_rd8(ops, O1PD_REG_ROLE_CTRL, &role) != 0 ||
+        o1pd_rd8(ops, O1PD_REG_CC_STATUS, &cc) != 0 ||
         o1pd_rd8(ops, O1PD_REG_PWR_STATUS, &pwr) != 0) {
         return O1PD_ERR_I2C;
     }
     uint8_t c1 = 0, c2 = 0;
-    o1pd_decode_cc(role, cc, &c1, &c2);
+    if ((cc & 0x20u) == 0u) {
+        o1pd_decode_cc(role, cc, &c1, &c2);
+    }
 
-    /* If nothing seen under Rd/Rd (e.g. bus-powered monitor / C-to-DP adapter presenting Rd), run DRP toggle */
+    /* If nothing seen yet (e.g. detached or still looking), run DRP toggle */
     if (c1 == 0u && c2 == 0u) {
         role = 0x55u; /* DRP=1, Rp=1.5A, Rp/Rp */
         if (o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, role) != 0 ||
@@ -307,27 +370,50 @@ static inline O1PdStatus o1pd_detect_connection(const O1PdOps *ops, O1PdState *s
         (void)o1pd_rd8(ops, O1PD_REG_PWR_STATUS, &pwr);
     }
 
+    st->init_role  = role;
     st->cc_status  = cc;
     st->pwr_status = pwr;
     st->cc1        = c1;
     st->cc2        = c2;
     st->attached   = 1u;
 
-    /* Determine orientation & Source vs Sink role */
-    int is_sink = (cc & 0x10u) ? 1 : 0; /* CONNECT_RESULT: 1=we present Rd (Sink), 0=we present Rp (Source) */
+    int is_sink = o1pd_cc_is_sink(role, cc);
     if (is_sink) {
         st->orientation = (c2 != 0u && c1 == 0u) ? 1u : 0u;
-        (void)o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, 0x0Au); /* Lock Rd/Rd */
+        if (role != 0x0Au) (void)o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, 0x0Au); /* Lock Rd/Rd */
     } else {
         /* Source presenting Rp: peer Rd reads 2 (0b10); Ra reads 1 (0b01) */
         st->orientation = (c2 == 2u && c1 != 2u) ? 1u : 0u;
-        (void)o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, 0x15u); /* Lock Rp 1.5A */
+        if ((role & 0x40u) != 0u || (role & 0x0Fu) != 0x05u) {
+            (void)o1pd_wr8(ops, O1PD_REG_ROLE_CTRL, 0x15u); /* Lock Rp 1.5A */
+        }
     }
 
-    if (o1pd_wr8(ops, O1PD_REG_TCPC_CTRL, st->orientation) != 0) return O1PD_ERR_I2C;
+    /* Read-modify-write TCPC_CTRL (0x19) bit 0 ONLY (matches sc660x_set_polarity) */
+    uint8_t r19 = 0u;
+    (void)o1pd_rd8(ops, O1PD_REG_TCPC_CTRL, &r19);
+    r19 = (uint8_t)((r19 & 0xFEu) | (st->orientation & 1u));
+    st->reg19_val = r19;
+    if (o1pd_wr8(ops, O1PD_REG_TCPC_CTRL, r19) != 0) return O1PD_ERR_I2C;
+
+    /* If Source and inactive CC pin presents Ra (0b01), enable VCONN (PWR_CTRL 0x1C bit 0)
+     * to power active C-to-DP cables / e-Markers (verified from dijun tcpc_sc660x.ko sc660x_set_vconn). */
+    if (!is_sink) {
+        uint8_t other_cc = st->orientation ? c1 : c2;
+        if (other_cc == 1u) {
+            uint8_t r1c = 0u;
+            if (o1pd_rd8(ops, O1PD_REG_PWR_CTRL, &r1c) == 0 && (r1c & 0x01u) == 0u) {
+                r1c |= 0x01u;
+                (void)o1pd_wr8(ops, O1PD_REG_PWR_CTRL, r1c);
+                st->reg1c_val = r1c;
+                ops->delay_us(ops->ctx, 5000u);
+            }
+        }
+    }
     if (o1pd_set_msg_header(ops, st, is_sink ? 0u : 1u, is_sink ? 0u : 1u) != 0) return O1PD_ERR_I2C;
     if (o1pd_wr16(ops, O1PD_REG_ALERT, 0xFFFFu) != 0) return O1PD_ERR_I2C;
     if (o1pd_wr8(ops, O1PD_REG_RX_DETECT, 0x21u) != 0) return O1PD_ERR_I2C; /* SOP + HardReset */
+    st->rx_detect_val = 0x21u;
     return O1PD_OK;
 }
 
@@ -362,7 +448,20 @@ static inline O1PdStatus o1pd_tx_sop(const O1PdOps *ops, O1PdState *st, uint8_t 
         buf[3u + i * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
     }
 
-    /* Clear stale TX alert bits before transmitting */
+    /* Clear stale TX alert bits & handle any latched RX_HARD_RESET (TCPCI blocks TX & clears RX_DETECT until cleared!) */
+    {
+        uint16_t pre_al = 0;
+        if (o1pd_rd16(ops, O1PD_REG_ALERT, &pre_al) == 0 && (pre_al & O1PD_ALERT_RX_HARD_RESET)) {
+            (void)o1pd_wr16(ops, O1PD_REG_ALERT, O1PD_ALERT_RX_HARD_RESET);
+            st->msg_id = 0u;
+            hdr = o1pd_build_hdr(st, msg_type, ndo);
+            st->msg_id = 1u;
+            buf[1] = (uint8_t)(hdr & 0xFFu);
+            buf[2] = (uint8_t)(hdr >> 8);
+            (void)o1pd_set_msg_header(ops, st, st->power_role, st->data_role);
+            (void)o1pd_wr8(ops, O1PD_REG_RX_DETECT, 0x21u);
+        }
+    }
     (void)o1pd_wr16(ops, O1PD_REG_ALERT, (uint16_t)(O1PD_ALERT_TX_SUCCESS | O1PD_ALERT_TX_DISCARDED | O1PD_ALERT_TX_FAILED));
     if (ops->i2c_wr_blk(ops->ctx, O1PD_TCPC_BUS, O1PD_TCPC_ADDR, O1PD_REG_TX_BYTE_CNT, buf, (uint32_t)(3u + 4u * ndo)) != 0) {
         return O1PD_ERR_I2C;
@@ -375,16 +474,28 @@ static inline O1PdStatus o1pd_tx_sop(const O1PdOps *ops, O1PdState *st, uint8_t 
     for (uint32_t i = 0; i < 60u; ++i) {
         uint16_t al = 0;
         if (o1pd_rd16(ops, O1PD_REG_ALERT, &al) != 0) return O1PD_ERR_I2C;
+        st->last_alert = al;
+        if (al & O1PD_ALERT_RX_HARD_RESET) {
+            (void)o1pd_wr16(ops, O1PD_REG_ALERT, (uint16_t)(al & (O1PD_ALERT_RX_HARD_RESET | O1PD_ALERT_TX_FAILED | O1PD_ALERT_TX_DISCARDED)));
+            st->msg_id = 0u;
+            (void)o1pd_set_msg_header(ops, st, st->power_role, st->data_role);
+            (void)o1pd_wr8(ops, O1PD_REG_RX_DETECT, 0x21u);
+            st->tx_fail_count++;
+            return O1PD_ERR_TX_FAIL;
+        }
         if (al & O1PD_ALERT_TX_SUCCESS) {
             (void)o1pd_wr16(ops, O1PD_REG_ALERT, O1PD_ALERT_TX_SUCCESS);
+            st->tx_ok_count++;
             return O1PD_OK;
         }
         if (al & (O1PD_ALERT_TX_FAILED | O1PD_ALERT_TX_DISCARDED)) {
             (void)o1pd_wr16(ops, O1PD_REG_ALERT, (uint16_t)(al & (O1PD_ALERT_TX_FAILED | O1PD_ALERT_TX_DISCARDED)));
+            st->tx_fail_count++;
             return O1PD_ERR_TX_FAIL;
         }
         ops->delay_us(ops->ctx, 500u);
     }
+    st->tx_fail_count++;
     return O1PD_ERR_TX_FAIL;
 }
 
@@ -604,22 +715,73 @@ static inline O1PdStatus o1pd_negotiate_dp_altmode(const O1PdOps *ops, O1PdState
 
     /* Phase 1: Establish explicit USB-PD power contract */
     if (st->power_role == 1u) {
-        /* Tablet is Source + DFP: offer 5V 1.5A PDO */
-        uint32_t src_pdo = 0x08019096u;
-        for (uint32_t attempt = 0; attempt < 5u; ++attempt) {
-            if (o1pd_tx_sop(ops, st, O1PD_DATA_SRC_CAP, &src_pdo, 1u) == O1PD_OK) {
-                O1PdMsg m;
-                if (o1pd_rx_sop(ops, st, &m, 120u) == O1PD_OK) {
-                    if (m.msg_type == O1PD_DATA_REQUEST && m.ndo >= 1u) {
-                        (void)o1pd_tx_sop(ops, st, O1PD_CTRL_ACCEPT, NULL, 0u);
-                        (void)o1pd_tx_sop(ops, st, O1PD_CTRL_PS_RDY, NULL, 0u);
-                        break;
+        /* Phone/Tablet is Source + DFP: offer 5V 1.5A PDO (USB Comm + DRD)
+         * Verified from Android dijun dmesg: unpowered C-to-DP cables need ~380ms after 5V OTG
+         * before responding GoodCRC; space Source_Cap retries by 150ms (tTypeCSendSourceCap). */
+        uint32_t src_pdo = 0x0E019096u;
+        int src_contract = 0;
+        for (uint32_t attempt = 0; attempt < 8u; ++attempt) {
+            if (attempt == 3u && st->tx_ok_count == 0u) {
+                /* Peer may have stale msg_id from earlier o1batt SRC_CAP: issue Soft_Reset */
+                st->msg_id = 0u;
+                (void)o1pd_tx_sop(ops, st, O1PD_CTRL_SOFT_RESET, NULL, 0u);
+                ops->delay_us(ops->ctx, 20000u);
+            } else if (attempt == 4u && !src_contract) {
+                /* Peer may be in post-timeout Billboard or need clean reset: send Hard_Reset & wait 300ms (tSrcRecover) */
+                (void)o1pd_tx_hard_reset(ops, st);
+                ops->delay_us(ops->ctx, 300000u);
+            } else if (attempt == 7u && st->tx_ok_count == 0u) {
+                /* Last resort diagnostic/recovery: probe opposite CC polarity once in case orientation was inverted */
+                uint8_t alt_ori = st->orientation ^ 1u;
+                uint8_t alt_r19 = (uint8_t)((st->reg19_val & 0xFEu) | alt_ori);
+                (void)o1pd_wr8(ops, O1PD_REG_TCPC_CTRL, alt_r19);
+                if (o1pd_tx_sop(ops, st, O1PD_DATA_SRC_CAP, &src_pdo, 1u) == O1PD_OK) {
+                    st->orientation = alt_ori;
+                    st->reg19_val   = alt_r19;
+                    st->polarity_flipped = 1u;
+                    O1PdMsg m;
+                    if (o1pd_rx_sop(ops, st, &m, 150u) == O1PD_OK) {
+                        if (m.msg_type == O1PD_DATA_REQUEST && m.ndo >= 1u) {
+                            if (o1pd_tx_sop(ops, st, O1PD_CTRL_ACCEPT, NULL, 0u) == O1PD_OK) {
+                                ops->delay_us(ops->ctx, 15000u);
+                                if (o1pd_tx_sop(ops, st, O1PD_CTRL_PS_RDY, NULL, 0u) == O1PD_OK) {
+                                    src_contract = 1;
+                                    break;
+                                }
+                            }
+                        } else {
+                            o1pd_handle_bg_msg(ops, st, &m);
+                        }
                     }
-                    o1pd_handle_bg_msg(ops, st, &m);
+                    break;
+                } else {
+                    /* Restore detected polarity */
+                    (void)o1pd_wr8(ops, O1PD_REG_TCPC_CTRL, st->reg19_val);
+                    break;
                 }
             }
-            ops->delay_us(ops->ctx, 50000u);
+            if (o1pd_tx_sop(ops, st, O1PD_DATA_SRC_CAP, &src_pdo, 1u) == O1PD_OK) {
+                O1PdMsg m;
+                if (o1pd_rx_sop(ops, st, &m, 150u) == O1PD_OK) {
+                    if (m.msg_type == O1PD_DATA_REQUEST && m.ndo >= 1u) {
+                        if (o1pd_tx_sop(ops, st, O1PD_CTRL_ACCEPT, NULL, 0u) == O1PD_OK) {
+                            ops->delay_us(ops->ctx, 15000u); /* tSrcTransition before PS_RDY */
+                            if (o1pd_tx_sop(ops, st, O1PD_CTRL_PS_RDY, NULL, 0u) == O1PD_OK) {
+                                src_contract = 1;
+                                break;
+                            }
+                            /* PS_RDY failed (e.g. peer sent Hard Reset): let peer settle before re-offering SRC_CAP */
+                            ops->delay_us(ops->ctx, 250000u);
+                            continue;
+                        }
+                    } else {
+                        o1pd_handle_bg_msg(ops, st, &m);
+                    }
+                }
+            }
+            ops->delay_us(ops->ctx, 150000u);
         }
+        (void)src_contract;
     } else {
         /* Tablet is Sink + UFP: wait for monitor's Source_Capabilities -> Request 5V -> Accept -> PS_RDY.
          * If monitor was already plugged before Windows booted and stopped advertising, poke with

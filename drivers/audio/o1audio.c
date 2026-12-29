@@ -614,9 +614,16 @@ static int aud_spmi_ch1_xfer(O1AUDIO_EXT *e, uint16_t reg, uint8_t *val, int wri
     return -3;
 }
 
-static void aud_enable_mldo7_va_locked(O1AUDIO_EXT *e) {
+static void aud_enable_va_rail_locked(O1AUDIO_EXT *e) {
     e->vaEnOk = 0u;
     if (!e->spmi.va) return;
+
+    /* jinghu uses PMIC MLDO7 (0x0A18..0x0A1B); dijun uses PMIC MLDO8 (0x0A1C..0x0A1F) */
+    int is_dijun = (e->aud.target_id == O1AUDIO_TARGET_ID_DIJUN) ? 1 : 0;
+    uint16_t reg_pwr  = is_dijun ? O1AUD_PMIC_MLDO8_PWR_REG : O1AUD_PMIC_MLDO7_PWR_REG;
+    uint16_t reg_lp   = is_dijun ? O1AUD_PMIC_MLDO8_LP_REG  : O1AUD_PMIC_MLDO7_LP_REG;
+    uint16_t reg_vr   = is_dijun ? O1AUD_PMIC_MLDO8_VR_VSET : O1AUD_PMIC_MLDO7_VR_VSET;
+    uint16_t reg_sw   = is_dijun ? O1AUD_PMIC_MLDO8_SW_VSET : O1AUD_PMIC_MLDO7_SW_VSET;
 
     if (e->SharedSyncEvent) {
         LARGE_INTEGER to;
@@ -624,16 +631,16 @@ static void aud_enable_mldo7_va_locked(O1AUDIO_EXT *e) {
         (void)KeWaitForSingleObject(e->SharedSyncEvent, 0, 0, 0, &to);
     }
 
-    uint8_t vset = O1AUD_PMIC_MLDO7_VSET_1800MV; /* 1800 mV */
+    uint8_t vset = is_dijun ? O1AUD_PMIC_MLDO8_VSET_1800MV : O1AUD_PMIC_MLDO7_VSET_1800MV; /* 1800 mV */
     uint8_t lp   = 0x00u;                        /* normal mode */
     uint8_t en   = 0x01u;                        /* enable */
-    int rc0 = aud_spmi_ch1_xfer(e, O1AUD_PMIC_MLDO7_SW_VSET, &vset, 1);
-    int rc1 = aud_spmi_ch1_xfer(e, O1AUD_PMIC_MLDO7_LP_REG,  &lp,   1);
-    int rc2 = aud_spmi_ch1_xfer(e, O1AUD_PMIC_MLDO7_PWR_REG, &en,   1);
+    int rc0 = aud_spmi_ch1_xfer(e, reg_sw,  &vset, 1);
+    int rc1 = aud_spmi_ch1_xfer(e, reg_lp,  &lp,   1);
+    int rc2 = aud_spmi_ch1_xfer(e, reg_pwr, &en,   1);
     KeStallExecutionProcessor(300u); /* >=240 us per pmic_regulator_def.h */
     uint8_t pwr_rb = 0u, vset_rb = 0u;
-    int rc3 = aud_spmi_ch1_xfer(e, O1AUD_PMIC_MLDO7_PWR_REG, &pwr_rb,  0);
-    int rc4 = aud_spmi_ch1_xfer(e, O1AUD_PMIC_MLDO7_VR_VSET, &vset_rb, 0);
+    int rc3 = aud_spmi_ch1_xfer(e, reg_pwr, &pwr_rb,  0);
+    int rc4 = aud_spmi_ch1_xfer(e, reg_vr,  &vset_rb, 0);
 
     if (e->SharedSyncEvent) {
         (void)KeSetEvent(e->SharedSyncEvent, 0, 0);
@@ -670,6 +677,7 @@ static int aud_gpio_set_impl(void *ctx, uint32_t gpio, int high) {
     else if (gpio >= 113u && gpio <= 144u) { bank_off = 0x080u; bit = gpio - 113u; }
     else if (gpio >= 145u && gpio <= 170u) { bank_off = 0x100u; bit = gpio - 145u; }
     else if (gpio >= 177u && gpio <= 182u) { bank_off = 0x100u; bit = 26u + (gpio - 177u); }
+    else if (gpio >= 183u && gpio <= 214u) { bank_off = 0x180u; bit = gpio - 183u; }
     else return -1;
     if (!bank->va) return -1;
 
@@ -698,6 +706,13 @@ static void aud_config_pinmux_and_resets_locked(O1AUDIO_EXT *e) {
             aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO122, 0u);
             aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO155, 0u);
             aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO081, 0u);
+        } else {
+            /* dijun PRJ-060 safe (<0x800): gpio_len (GPIO_109/189), rcv_sw (GPIO_099), CS47L92 reset (GPIO_081) -> func 0.
+             * NOTE: GPIO_133 (B rst, IOM=0x870) & GPIO_169 (T rst, IOM=0x83C) are >=0x800 SECURE and default to GPIO func 0! */
+            aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO081, 0u);
+            aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO099, 0u);
+            aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO109, 0u);
+            aud_mmio_wr32(&e->periIom, O1AUD_PERI_IOM_GPIO189, 0u);
         }
     }
 
@@ -714,6 +729,21 @@ static void aud_config_pinmux_and_resets_locked(O1AUDIO_EXT *e) {
         (void)aud_gpio_set_impl(e, O1AUD_GPIO_JINGHU_PA_ALL_RST, 1);
         (void)aud_gpio_set_impl(e, O1AUD_GPIO_CS47L92_RESET,     1);
         /* Match cs35l43.c L3676: wait 210 ms for Cirrus SmartPA OTP/ROM boot */
+        aud_delay_us_impl(NULL, 210000u);
+    } else {
+        /* dijun: enable SmartPA level shifters (GPIO_109/189) + Top speaker RCV switch (GPIO_099=HIGH) */
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_JINGHU_LEN0, 1);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_DIJUN_LEN1,  1);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_DIJUN_RCV_SW, 1);
+
+        /* Release Bottom (GPIO_133), Top (GPIO_169), and CS47L92 (GPIO_081) resets with spec pulse */
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_DIJUN_PA_B_RST, 0);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_DIJUN_PA_T_RST, 0);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_CS47L92_RESET,  0);
+        aud_delay_us_impl(NULL, 3000u);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_DIJUN_PA_B_RST, 1);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_DIJUN_PA_T_RST, 1);
+        (void)aud_gpio_set_impl(e, O1AUD_GPIO_CS47L92_RESET,  1);
         aud_delay_us_impl(NULL, 210000u);
     }
 
@@ -960,9 +990,9 @@ static int aud_read_fw_file(const WCHAR *nt_path, uint8_t *buf, uint32_t max_len
     return (total > 0u) ? 0 : -3;
 }
 
-/* Load stock Halo DSP firmware, per-speaker tuning & factory ReDC into all 8 jinghu PAs */
+/* Load stock Halo DSP firmware, per-speaker tuning & optional factory ReDC into all PAs (jinghu 8x / dijun 2x) */
 static void aud_load_halo_dsp_all_locked(O1AUDIO_EXT *e) {
-    if (!e || e->aud.target_id != O1AUDIO_TARGET_ID_JINGHU || e->aud.pa_present_mask == 0u) return;
+    if (!e || e->aud.pa_present_mask == 0u) return;
 
     uint8_t *wmfw_buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 65536u, O1AUDIO_POOL_TAG);
     uint8_t *bin1_buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 24576u, O1AUDIO_POOL_TAG);
@@ -984,17 +1014,22 @@ static void aud_load_halo_dsp_all_locked(O1AUDIO_EXT *e) {
         aud_delay_us_impl(NULL, 500000u);
     }
 
-    /* Load factory ReDC calibration (crus_calr.bin: 8 LE u32s = WUL,WUR,WDL,WDR,TUL,TUR,TDL,TDR) */
+    /* Load optional factory ReDC calibration (crus_calr.bin: 8 LE u32s on jinghu, 2 LE u32s if present on dijun) */
     uint32_t calr_raw[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     uint32_t calr_len = 0u;
     if (aud_read_fw_file(L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\crus_calr.bin",
-                         bin2_buf, 64u, &calr_len) == 0 && calr_len >= 32u) {
-        for (uint32_t i = 0u; i < 8u; ++i) calr_raw[i] = o1halo_rd_le32(bin2_buf + i * 4u);
+                         bin2_buf, 64u, &calr_len) == 0) {
+        uint32_t n_words = calr_len / 4u;
+        if (n_words > 8u) n_words = 8u;
+        for (uint32_t i = 0u; i < n_words; ++i) calr_raw[i] = o1halo_rd_le32(bin2_buf + i * 4u);
     }
-    /* Map e->aud.pa[0..7] (WUL,WUR,TUL,TUR,WDL,WDR,TDL,TDR) -> crus_calr.bin slot index */
-    static const uint8_t pa_to_calr[8] = { 0u, 1u, 4u, 5u, 2u, 3u, 6u, 7u };
 
-    static const WCHAR *const bin1_paths[8] = {
+    int is_dijun = (e->aud.target_id == O1AUDIO_TARGET_ID_DIJUN) ? 1 : 0;
+    /* Map e->aud.pa[0..7] -> crus_calr.bin slot index */
+    static const uint8_t jinghu_pa_to_calr[8] = { 0u, 1u, 4u, 5u, 2u, 3u, 6u, 7u };
+    static const uint8_t dijun_pa_to_calr[2]  = { 0u, 1u };
+
+    static const WCHAR *const jinghu_bin1[8] = {
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\WUL-cs35l43-dsp1-spk-prot.bin",
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\WUR-cs35l43-dsp1-spk-prot.bin",
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\TUL-cs35l45-dsp1-spk-prot.bin",
@@ -1004,7 +1039,7 @@ static void aud_load_halo_dsp_all_locked(O1AUDIO_EXT *e) {
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\TDL-cs35l45-dsp1-spk-prot.bin",
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\TDR-cs35l45-dsp1-spk-prot.bin",
     };
-    static const WCHAR *const bin2_paths[8] = {
+    static const WCHAR *const jinghu_bin2[8] = {
         NULL,
         NULL,
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\TUL-cs35l45-delta-music-spk-prot.bin",
@@ -1014,42 +1049,60 @@ static void aud_load_halo_dsp_all_locked(O1AUDIO_EXT *e) {
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\TDL-cs35l45-delta-music-spk-prot.bin",
         L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\TDR-cs35l45-delta-music-spk-prot.bin",
     };
+    static const WCHAR *const dijun_bin1[2] = {
+        L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\B-cs35l43-dsp1-spk-prot.bin",
+        L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\T-cs35l43-dsp1-spk-prot.bin",
+    };
+    static const WCHAR *const dijun_bin2[2] = {
+        L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\B-cs35l43-delta-music-spk-prot.bin",
+        L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\T-cs35l43-delta-music-spk-prot.bin",
+    };
 
     O1AudOps ops;
     aud_make_ops(e, &ops);
     e->aud.pa_dsp_mask = 0u;
     int32_t dsp_rc[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
-    /* Pass 1: Boot all 4x CS35L43 Woofers (indices 0, 1, 4, 5) using cached cs35l43 wmfw */
+    /* Pass 1: Boot all CS35L43 Woofers/Full-Range PAs using cached cs35l43 wmfw */
     if (got_l43 == 0 && wmfw43_len > 24u) {
         for (uint32_t i = 0u; i < e->aud.pa_count && i < 8u; ++i) {
             if (!e->aud.pa[i].present || e->aud.pa[i].chip_type != O1AUDIO_PA_CS35L43_WOOFER) continue;
-            uint32_t b1_len = 0u;
-            if (aud_read_fw_file(bin1_paths[i], bin1_buf, 24576u, &b1_len) != 0) {
+            const WCHAR *b1_path = is_dijun ? dijun_bin1[i] : jinghu_bin1[i];
+            const WCHAR *b2_path = is_dijun ? dijun_bin2[i] : jinghu_bin2[i];
+            uint32_t b1_len = 0u, b2_len = 0u;
+            if (aud_read_fw_file(b1_path, bin1_buf, 24576u, &b1_len) != 0) {
                 dsp_rc[i] = -10;
                 continue;
             }
+            if (b2_path != NULL) {
+                if (aud_read_fw_file(b2_path, bin2_buf, 16384u, &b2_len) != 0) {
+                    b2_len = 0u; /* Delta music tuning is optional if not staged */
+                }
+            }
+            uint32_t cal_slot = is_dijun ? dijun_pa_to_calr[i] : jinghu_pa_to_calr[i];
             dsp_rc[i] = (int32_t)o1halo_boot_one_pa(
                 &ops, &e->aud, i, wmfw_buf, wmfw43_len,
-                bin1_buf, b1_len, NULL, 0u, calr_raw[pa_to_calr[i]], &e->haloDsp[i]);
+                bin1_buf, b1_len, b2_len ? bin2_buf : NULL, b2_len,
+                calr_raw[cal_slot], &e->haloDsp[i]);
         }
     }
 
-    /* Pass 2: Boot all 4x CS35L45 Tweeters (indices 2, 3, 6, 7) using cached cs35l45 wmfw */
+    /* Pass 2: Boot all 4x CS35L45 Tweeters (jinghu only) using cached cs35l45 wmfw */
     uint32_t wmfw45_len = 0u;
-    if (aud_read_fw_file(L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\cs35l45-dsp1-spk-prot.wmfw",
+    if (!is_dijun &&
+        aud_read_fw_file(L"\\??\\C:\\Windows\\O1Drivers\\o1audio\\fw\\cs35l45-dsp1-spk-prot.wmfw",
                          wmfw_buf, 65536u, &wmfw45_len) == 0 && wmfw45_len > 24u) {
         for (uint32_t i = 0u; i < e->aud.pa_count && i < 8u; ++i) {
             if (!e->aud.pa[i].present || e->aud.pa[i].chip_type != O1AUDIO_PA_CS35L45_TWEETER) continue;
             uint32_t b1_len = 0u, b2_len = 0u;
-            if (aud_read_fw_file(bin1_paths[i], bin1_buf, 24576u, &b1_len) != 0 ||
-                aud_read_fw_file(bin2_paths[i], bin2_buf, 16384u, &b2_len) != 0) {
+            if (aud_read_fw_file(jinghu_bin1[i], bin1_buf, 24576u, &b1_len) != 0 ||
+                aud_read_fw_file(jinghu_bin2[i], bin2_buf, 16384u, &b2_len) != 0) {
                 dsp_rc[i] = -11;
                 continue;
             }
             dsp_rc[i] = (int32_t)o1halo_boot_one_pa(
                 &ops, &e->aud, i, wmfw_buf, wmfw45_len,
-                bin1_buf, b1_len, bin2_buf, b2_len, calr_raw[pa_to_calr[i]], &e->haloDsp[i]);
+                bin1_buf, b1_len, bin2_buf, b2_len, calr_raw[jinghu_pa_to_calr[i]], &e->haloDsp[i]);
         }
     }
 
@@ -1331,10 +1384,8 @@ static void aud_probe_hw_locked(O1AUDIO_EXT *e) {
     O1AudOps ops;
     aud_make_ops(e, &ops);
 
-    /* 1. Enable PMIC MLDO7 (1.8V VA) via O1SpmiFfaSync-serialized SPMI CH1 on jinghu */
-    if (e->aud.target_id == O1AUDIO_TARGET_ID_JINGHU) {
-        aud_enable_mldo7_va_locked(e);
-    }
+    /* 1. Enable PMIC VA rail via O1SpmiFfaSync-serialized SPMI CH1 (MLDO7 on jinghu, MLDO8 on dijun) */
+    aud_enable_va_rail_locked(e);
 
     /* 2. Enable peripheral I2C0 / I2C1 / I2C2 clocks (< 0x800 PRJ-060 safe) */
     e->i2cClkMask = 0u;
@@ -1366,7 +1417,7 @@ static void aud_probe_hw_locked(O1AUDIO_EXT *e) {
     /* 6. Probe CS47L92 Madera Codec @ I2C2 0x1A (NEVER touches 0x75 buckboost2!) */
     (void)o1aud_codec_probe_init(&ops, &e->aud);
 
-    aud_log_str(e, "PROBE_V2 (" O1AUDIO_TAG_STR " v1.0.3.9) mldo7_ok="); aud_log_hex(e, e->vaEnOk, 2);
+    aud_log_str(e, "PROBE_V2 (" O1AUDIO_TAG_STR " v1.0.4.1) va_ok="); aud_log_hex(e, e->vaEnOk, 2);
     aud_log_str(e, " pwr="); aud_log_hex(e, e->vaPwrReg, 2);
     aud_log_str(e, " vset="); aud_log_hex(e, e->vaVsetReg, 2);
     aud_log_str(e, " i2c_clk="); aud_log_hex(e, e->i2cClkMask, 4);
@@ -2145,9 +2196,7 @@ static void aud_wavert_pump_worker(PVOID ctx) {
     e->waveCond.cur_gain_q15[0] = __atomic_load_n(&e->ksGainQ15[0], __ATOMIC_ACQUIRE);
     e->waveCond.cur_gain_q15[1] = __atomic_load_n(&e->ksGainQ15[1], __ATOMIC_ACQUIRE);
 
-    const uint32_t cap_max = 128u * period_bytes; /* 491,520 B = 2.56s diagnostic PCM capture */
-    uint8_t *cap_buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap_max, O1AUDIO_POOL_TAG);
-    uint32_t cap_off = 0u;
+    /* Removed diagnostic 480KB wavert_cap.pcm disk write (stalled aud_lock on stream stop) */
     O1AudOps ops;
     aud_make_ops(e, &ops);
     int boot_rc = aud_adsp_boot_locked(e);
@@ -2204,20 +2253,22 @@ static void aud_wavert_pump_worker(PVOID ctx) {
             /* Power up all 8 speakers (4x CS35L43 + Halo-DSP-verified 4x CS35L45);
              * any PA without verified Halo DSP stays fail-closed (CS35L45 muted, CS35L43 <= -15dB/Gain=6)! */
             if (e->aud.pa_dsp_mask != 0u) {
-                (void)o1aud_smartpa_set_volume(&ops, &e->aud, 0 /* 0.0 dB stock protected */, CS35L43_DSP_PROTECTED_GAIN, 0, 0);
+                /* dijun phone speakers lack factory cal_r & Android ADSP limiter: keep -3.0 dB (-24) clean headroom */
+                int32_t dsp_vol = (e->aud.target_id == O1AUDIO_TARGET_ID_DIJUN) ? -24 : 0;
+                (void)o1aud_smartpa_set_volume(&ops, &e->aud, dsp_vol, CS35L43_DSP_PROTECTED_GAIN, 0, 0);
             } else {
                 (void)o1aud_smartpa_set_volume(&ops, &e->aud, O1AUDIO_CS35L43_MAX_DIG_EIGHTH_DB, 6u, 0, 0);
             }
             e->aud.active_route = O1AUDIO_ROUTE_SPEAKER;
 
-            /* Reconcile blocks consumed during ~20ms cold PA wake-up -> crisp 20ms (1-block) lead for instant chimes! */
+            /* Reconcile blocks consumed during cold PA wake-up -> 40ms (2-block) lead to prevent startup pops! */
             while (aud_ipc_poll_rx_locked(e, &e->rxMsg) == 1) {
                 if (e->rxMsg.hdr.cmd_id == O1AUD_ADSP_CMD_AUD_CTRL &&
                     e->rxMsg.hdr.func_id == O1AUD_ADSP_FUNC_WRITE) {
                     rel_blocks++;
                 }
             }
-            while (put_blocks < rel_blocks + 1u) {
+            while (put_blocks < rel_blocks + 2u) {
                 aud_memzero((void *)(e->adspDma.va + O1AUD_SMEM_HEAD_SIZE + (put_blocks % period_num) * period_bytes),
                             period_bytes);
                 __asm__ volatile("dsb sy" ::: "memory");
@@ -2317,10 +2368,7 @@ static void aud_wavert_pump_worker(PVOID ctx) {
             } else {
                 break;
             }
-            if (cap_buf && cap_off + period_bytes <= cap_max && (cap_off > 0u || blk_peak > 64)) {
-                aud_memcpy(cap_buf + cap_off, e->periodScratch, period_bytes);
-                cap_off += period_bytes;
-            }
+            (void)blk_peak;
             aud_memcpy((void *)(e->adspDma.va + O1AUD_SMEM_HEAD_SIZE + (put_blocks % period_num) * period_bytes),
                        e->periodScratch, period_bytes);
             __asm__ volatile("dsb sy" ::: "memory");
@@ -2331,7 +2379,7 @@ static void aud_wavert_pump_worker(PVOID ctx) {
         }
         e->adspSmemROff = rel_blocks;
         e->adspSmemWOff = put_blocks;
-        if ((loop_ticks % 50u) == 0u && !e->aud.master_muted) {
+        if ((loop_ticks % 200u) == 0u && !e->aud.master_muted) {
             if (o1aud_smartpa_check_faults(&ops, &e->aud)) {
                 pa_faulted = 1;
             }
@@ -2413,13 +2461,7 @@ static void aud_wavert_pump_worker(PVOID ctx) {
             aud_delay_us_impl(NULL, 2000u);
         }
     }
-    if (cap_buf) {
-        if (cap_off >= period_bytes * 4u) {
-            aud_pcm_dump_flush(cap_buf, cap_off);
-        }
-        ExFreePoolWithTag(cap_buf, O1AUDIO_POOL_TAG);
-        cap_buf = NULL;
-    }
+    (void)aud_pcm_dump_flush;
     aud_log_str(e, "WAVERT_STOP rel="); aud_log_hex(e, rel_blocks, 4);
     aud_log_str(e, " put="); aud_log_hex(e, put_blocks, 4);
     aud_log_str(e, " ur="); aud_log_hex(e, underruns, 4);
@@ -3774,7 +3816,7 @@ static NTSTATUS aud_pc_start_device(DEVICE_OBJECT *dev, IRP *irp, PVOID resList)
 
     g_ext->portclsBound = 1u;
     aud_lock(g_ext);
-    aud_log_str(g_ext, "PORTCLS_OK WaveSpeaker + TopologySpeaker registered (v1.0.3.9)\r\n");
+    aud_log_str(g_ext, "PORTCLS_OK WaveSpeaker + TopologySpeaker registered (v1.0.4.1)\r\n");
     aud_log_flush(g_ext);
     aud_unlock(g_ext);
 

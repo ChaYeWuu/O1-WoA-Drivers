@@ -440,6 +440,76 @@ static void test_prj060_and_abi(void) {
     CHECK(sizeof(O1BATT_DIAG_INFO) == 108U, "O1BATT_DIAG_INFO size stable (108 bytes)");
 }
 
+/* =========================================================================
+ * Test 7: OTG 5V Boost / Unpowered C-to-DP Cable MUST NOT Report Charging
+ * ========================================================================= */
+static void test_otg_sourcing_masks_online(void) {
+    O1BATT_FG_SAMPLE fg_m, fg_s;
+    O1BATT_SC6601A_SAMPLE sc;
+    O1BATT_STATUS_INFO st;
+
+    memset(&fg_m, 0, sizeof(fg_m));
+    memset(&fg_s, 0, sizeof(fg_s));
+    memset(&sc,   0, sizeof(sc));
+
+    fg_m.valid = 1U; fg_m.voltage_mv = 4048U; fg_m.current_ma = -1238; fg_m.avg_current_ma = -1200;
+    fg_m.soc_pct = 70U; fg_m.soh_pct = 99U; fg_m.rm_mah = 4270U; fg_m.fcc_mah = 6100U; fg_m.dc_mah = 6100U;
+    fg_m.temp_dk = 3012U;
+
+    /* Case 1: Unpowered C-to-DP cable with GPIO6 OTG_BOOST_EN=1, VBUS=4803mV, pd=9 */
+    sc.valid = 1U; sc.online = 1U; sc.chg_phase = O1BATT_CHG_STAT_CC; sc.vbus_mv = 4803U; sc.ibus_ma = 1125U;
+    uint32_t src1 = o1batt_is_otg_vbus_sourcing(&sc, 1U, 1U, O1BATT_PD_FLAG_ATTACHED | O1BATT_PD_FLAG_OTG_BOOST_ON, 0x02U, 1U);
+    CHECK(src1 == 1U, "OTG GPIO+pd_flag detected as sourcing");
+    o1batt_apply_otg_online_mask(&sc, src1);
+    memset(&st, 0, sizeof(st));
+    o1batt_combine_telemetry(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_s, &sc, 0U, &st);
+    CHECK(st.sc_online == 0U, "OTG DP cable masks sc_online to 0");
+    CHECK((st.power_state & O1BATT_PWR_ON_LINE) == 0U, "OTG DP cable clears BATTERY_POWER_ON_LINE");
+    CHECK((st.power_state & O1BATT_PWR_CHARGING) == 0U, "OTG DP cable clears BATTERY_CHARGING");
+    CHECK((st.power_state & O1BATT_PWR_DISCHARGING) != 0U, "OTG DP cable reports BATTERY_DISCHARGING");
+
+    /* Case 2: o1dp holds Source+Rd (cc=0x08) even if o1batt pd_state.otg_boost_on==0 */
+    sc.valid = 1U; sc.online = 1U; sc.chg_phase = O1BATT_CHG_STAT_CC; sc.vbus_mv = 4803U;
+    uint32_t src2 = o1batt_is_otg_vbus_sourcing(&sc, 1U, 0U, 0U, 0x08U, 0U);
+    CHECK(src2 == 1U, "Source+Rd cc=0x08 detected as OTG sourcing");
+    o1batt_apply_otg_online_mask(&sc, src2);
+    memset(&st, 0, sizeof(st));
+    o1batt_combine_telemetry(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_s, &sc, 0U, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U, "Source+Rd cc=0x08 clears charging");
+
+    /* Case 3: Real charger / powered PD dock (cc=0x14 Rp, GPIO=0, i=+850mA) */
+    fg_m.current_ma = 850;
+    sc.valid = 1U; sc.online = 1U; sc.chg_phase = O1BATT_CHG_STAT_CC; sc.vbus_mv = 5000U;
+    uint32_t src3 = o1batt_is_otg_vbus_sourcing(&sc, 1U, 0U, O1BATT_PD_FLAG_ATTACHED, 0x14U, 0U);
+    CHECK(src3 == 0U, "Real charger Rp cc=0x14 is NOT OTG sourcing");
+    o1batt_apply_otg_online_mask(&sc, src3);
+    memset(&st, 0, sizeof(st));
+    o1batt_combine_telemetry(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_s, &sc, 0U, &st);
+    CHECK((st.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) ==
+          (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING), "Real charger keeps ON_LINE | CHARGING");
+
+    /* Case 4: SC6601A OTG buck isolate clears CHG_EN(0x3C[0]) + VAC_PD(0x08[5]) safely & restores on detach */
+    {
+        MOCK_I2C m;
+        O1BATT_I2C_BUS bus;
+        uint32_t blocked = 0U;
+        mock_i2c_init(&m);
+        bind_bus(&bus, &m);
+        m.slave_present[SC6601A_ADDR] = 1U;
+        m.regs[SC6601A_ADDR][SC6601A_REG_CHG_CTRL] = 0x01U; /* CHG_EN=1 */
+        m.regs[SC6601A_ADDR][SC6601A_REG_HK_CTRL2] = 0x20U; /* VAC_PD=1 */
+
+        CHECK(o1batt_sc6601_set_otg_buck_isolate(&bus, 1, 0, &blocked) == O1BATT_I2C_OK, "OTG buck isolate ON OK");
+        CHECK(blocked == 0U, "OTG buck isolate uses allowlisted regs only");
+        CHECK((m.regs[SC6601A_ADDR][SC6601A_REG_CHG_CTRL] & 0x01U) == 0U, "OTG buck isolate clears CHG_EN=0");
+        CHECK((m.regs[SC6601A_ADDR][SC6601A_REG_HK_CTRL2] & 0x20U) == 0U, "OTG buck isolate clears VAC_PD=0");
+
+        CHECK(o1batt_sc6601_set_otg_buck_isolate(&bus, 0, 1, &blocked) == O1BATT_I2C_OK, "OTG buck restore OK");
+        CHECK((m.regs[SC6601A_ADDR][SC6601A_REG_CHG_CTRL] & 0x01U) == 1U, "OTG buck restore sets CHG_EN=1");
+        CHECK((m.regs[SC6601A_ADDR][SC6601A_REG_HK_CTRL2] & 0x20U) == 0x20U, "OTG buck restore sets VAC_PD=1");
+    }
+}
+
 int main(void) {
     test_sc6601_adc_live_and_freeze();
     test_sc6601_allowlist_and_ovp14();
@@ -447,6 +517,7 @@ int main(void) {
     test_pd_9v_interlock_rx_and_uefi_exit();
     test_violin_1s2p_combiner();
     test_prj060_and_abi();
+    test_otg_sourcing_masks_online();
 
     printf("[HOST TESTS] passed=%d failed=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

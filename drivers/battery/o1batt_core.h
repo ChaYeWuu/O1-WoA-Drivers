@@ -893,6 +893,64 @@ static inline int o1batt_sc6601_read_sample(O1BATT_I2C_BUS *bus, O1BATT_SC6601A_
     return O1BATT_I2C_OK;
 }
 
+/* Detect whether XRING O1 is actively sourcing 5V OTG VBUS out (e.g. unpowered C-to-DP
+ * cable or USB-C OTG peripheral). When sourcing out, SC6601A VBUS_ADC reads our own ~4.5-5.0V
+ * boost voltage and MUST NOT be reported to Windows as external AC / Charging! */
+static inline uint32_t o1batt_is_otg_vbus_sourcing(
+    const O1BATT_SC6601A_SAMPLE *sc,
+    uint8_t pd_initialized,
+    uint8_t pd_otg_boost_on,
+    uint32_t pd_flags,
+    uint8_t pd_last_cc_status,
+    uint32_t otg_boost_gpio_high
+) {
+    if (otg_boost_gpio_high != 0U) return 1U;
+    if (pd_otg_boost_on != 0U || ((pd_flags & 0x0008U) != 0U)) return 1U;
+    if (sc && sc->valid && ((sc->reg_chg_ctrl & 0x02U) != 0U)) return 1U;
+    if (pd_initialized != 0U) {
+        uint8_t cc1 = (uint8_t)(pd_last_cc_status & 0x03U);
+        uint8_t cc2 = (uint8_t)((pd_last_cc_status >> 2) & 0x03U);
+        /* Source+Rd: ConnectResult(bit4)==0 and CC1 or CC2 == Rd(2) */
+        if ((pd_last_cc_status & 0x10U) == 0U && (cc1 == 2U || cc2 == 2U)) return 1U;
+    }
+    return 0U;
+}
+
+static inline void o1batt_apply_otg_online_mask(
+    O1BATT_SC6601A_SAMPLE *sc,
+    uint32_t otg_sourcing
+) {
+    if (otg_sourcing != 0U && sc && sc->valid) {
+        sc->online    = 0U;
+        sc->chg_phase = O1BATT_CHG_STAT_NONE;
+    }
+}
+
+/* Isolate SC6601A buck charger while external 5V OTG boost drives shared VBUS:
+ * - Clears CHG_EN (0x3C[0]=0) so SC6601A buck does NOT sink ~1.2A from our own 5V OTG boost
+ *   (prevents VBUS brownout to 4.51V that stalled unpowered C-to-DP cables & wasted ~5W!).
+ * - Clears VAC_PD (0x08[5]=0) matching stock subpmic_sc6601a_driver.ko sc6601_buckchg_set_otg_en.
+ * When OTG turns off (enable_isolate==0), restores CHG_EN=1 (and VAC_PD=1 if no charger Rp). */
+static inline int o1batt_sc6601_set_otg_buck_isolate(
+    O1BATT_I2C_BUS *bus,
+    int enable_isolate,
+    int restore_vac_pd,
+    uint32_t *blocked_counter
+) {
+    int rc1, rc2;
+    if (!bus) return O1BATT_I2C_ERR_PARAM;
+    if (enable_isolate) {
+        rc1 = o1batt_sc6601_safe_update_bits(bus, SC6601A_REG_CHG_CTRL, 0x01U, 0x00U, blocked_counter);
+        rc2 = o1batt_sc6601_safe_update_bits(bus, SC6601A_REG_HK_CTRL2, 0x20U, 0x00U, blocked_counter);
+    } else {
+        rc1 = o1batt_sc6601_safe_update_bits(bus, SC6601A_REG_CHG_CTRL, 0x01U, 0x01U, blocked_counter);
+        rc2 = restore_vac_pd
+              ? o1batt_sc6601_safe_update_bits(bus, SC6601A_REG_HK_CTRL2, 0x20U, 0x20U, blocked_counter)
+              : O1BATT_I2C_OK;
+    }
+    return (rc1 != O1BATT_I2C_OK) ? rc1 : rc2;
+}
+
 /* =========================================================================
  * 6. JEITA Thermal Derating & Charge Policy Guardrail Engine
  * ========================================================================= */
@@ -1719,6 +1777,8 @@ static inline int o1batt_pd_step(
             (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL, 0x15U); /* Rp 1.5A */
             (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_TCPC_CTRL, (uint8_t)(pd->orientation & 1U));
             (void)o1batt_pd_set_msg_header(bus, O1BATT_PD_PR_SOURCE, O1BATT_PD_DR_DFP);
+            /* Isolate SC6601A buck (CHG_EN=0, VAC_PD=0) BEFORE asserting 5V OTG boost so VBUS stays clean 5.0V */
+            (void)o1batt_sc6601_set_otg_buck_isolate(bus, 1, 0, NULL);
             if (otg_gpio_fn) otg_gpio_fn(otg_ctx, pd->board_id, 1);
             pd->otg_boost_on = 1U;
             pd->contract_mv  = 5000U;

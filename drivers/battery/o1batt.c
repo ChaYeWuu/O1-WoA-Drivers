@@ -487,6 +487,7 @@ typedef struct _O1BATT_DEV_EXT {
     uint32_t               i2c9_fg_probed;
     uint32_t               i2c9_fg_present;
     uint32_t               uefi_otg_cleared;
+    uint32_t               otg_cooloff_polls;
     uint32_t               sc8585_awake;
     uint32_t               ovp14_verified;
     uint32_t               pd_negotiation_attempted;
@@ -1242,8 +1243,15 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
     {
         int need_reread_sc = 0;
         int need_ovpgate   = 0;
+        uint32_t mask_otg_online = 0U;
 
         if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+            uint32_t pre_otg_gpio_hi  = o1b_gpio_get_bit(ext->va_gpio6, O1_GPIO6_BIT_OTG_BOOST_EN);
+            uint32_t was_otg_sourcing = o1batt_is_otg_vbus_sourcing(
+                NULL, ext->pd_state.initialized, ext->pd_state.otg_boost_on,
+                ext->pd_state.flags, ext->pd_state.last_cc_status, pre_otg_gpio_hi
+            );
+
             (void)o1batt_sc6601_read_sample(&ext->bus_i2c6, &sc);
 
             if (ext->pd_active_control) {
@@ -1277,11 +1285,39 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
             }
 
             {
-                uint32_t tcpc_sink_or_vbus = (((ext->pd_state.last_cc_status & 0x10U) != 0U) ||
-                                              ((ext->pd_state.last_pwr_status & 0x04U) != 0U)) ? 1U : 0U;
-                uint32_t charger_present   = (sc.valid && (((sc.hk_stat & 0x03U) == 0x03U) ||
-                                                           ((sc.chg_stat0 & 0x01U) != 0U) ||
-                                                           tcpc_sink_or_vbus)) ? 1U : 0U;
+                uint32_t otg_gpio_hi  = o1b_gpio_get_bit(ext->va_gpio6, O1_GPIO6_BIT_OTG_BOOST_EN);
+                uint32_t otg_sourcing = o1batt_is_otg_vbus_sourcing(
+                    &sc, ext->pd_state.initialized, ext->pd_state.otg_boost_on,
+                    ext->pd_state.flags, ext->pd_state.last_cc_status, otg_gpio_hi
+                );
+                uint32_t ext_rp_present = ((ext->pd_state.last_cc_status & 0x10U) != 0U) ? 1U : 0U;
+
+                if (otg_sourcing) {
+                    /* Keep SC6601A buck isolated (CHG_EN=0, VAC_PD=0) while 5V OTG boost is active
+                     * so SC6601A never sinks ~1.2A out of our own 5V VBUS rail (prevents 4.51V brownout!) */
+                    if (sc.valid && (((sc.reg_chg_ctrl & 0x01U) != 0U) || ((sc.reg_hk_ctrl2 & 0x20U) != 0U))) {
+                        (void)o1batt_sc6601_set_otg_buck_isolate(&ext->bus_i2c6, 1, 0, &ext->diag.forbidden_reg_blocked);
+                        need_reread_sc = 1;
+                    }
+                    ext->otg_cooloff_polls = 2U;
+                } else if (was_otg_sourcing) {
+                    /* OTG boost just turned off: restore SC6601A CHG_EN=1 and mask residual VBUS capacitor bleed */
+                    (void)o1batt_sc6601_set_otg_buck_isolate(&ext->bus_i2c6, 0, !ext_rp_present, &ext->diag.forbidden_reg_blocked);
+                    ext->otg_cooloff_polls = ext_rp_present ? 0U : 2U;
+                } else if (ext->otg_cooloff_polls > 0U) {
+                    if (ext_rp_present) ext->otg_cooloff_polls = 0U;
+                    else ext->otg_cooloff_polls--;
+                }
+
+                mask_otg_online = (otg_sourcing || was_otg_sourcing ||
+                                   (ext->otg_cooloff_polls > 0U && !ext_rp_present)) ? 1U : 0U;
+
+                uint32_t tcpc_sink_or_vbus = (ext_rp_present ||
+                                              (!mask_otg_online && ((ext->pd_state.last_pwr_status & 0x04U) != 0U))) ? 1U : 0U;
+                uint32_t charger_present   = (!mask_otg_online && sc.valid &&
+                                              (((sc.hk_stat & 0x03U) == 0x03U) ||
+                                               ((sc.chg_stat0 & 0x01U) != 0U) ||
+                                               tcpc_sink_or_vbus)) ? 1U : 0U;
 
                 /* One-shot UEFI OTG GPIO teardown whenever external VBUS or charger Rp is seen */
                 if (tcpc_sink_or_vbus && !ext->uefi_otg_cleared) {
@@ -1291,6 +1327,8 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
                     ext->pd_state.otg_boost_on = 0U;
                     ext->pd_state.flags &= ~O1BATT_PD_FLAG_OTG_BOOST_ON;
                 }
+
+                o1batt_apply_otg_online_mask(&sc, mask_otg_online);
 
                 /* If charger present and SC6601A ADC_EN (0x0F[7]) is 0, enable ADC (0x10=0x02, 0x0F=0x80) */
                 if (charger_present && ((sc.reg_adc_ctrl & 0x80U) == 0U)) {
@@ -1362,6 +1400,18 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
                 (void)o1batt_sc6601_read_sample(&ext->bus_i2c6, &sc);
                 o1b_unlock_sync_event(ext->ev_i2c6_sync);
             }
+        }
+
+        /* Mask SC6601A online/charging whenever 5V OTG boost is sourcing VBUS out (or cooling off after unplug) */
+        {
+            uint32_t otg_gpio_hi  = o1b_gpio_get_bit(ext->va_gpio6, O1_GPIO6_BIT_OTG_BOOST_EN);
+            uint32_t otg_sourcing = o1batt_is_otg_vbus_sourcing(
+                &sc, ext->pd_state.initialized, ext->pd_state.otg_boost_on,
+                ext->pd_state.flags, ext->pd_state.last_cc_status, otg_gpio_hi
+            );
+            uint32_t final_mask = (mask_otg_online || otg_sourcing) ? 1U : 0U;
+            o1batt_apply_otg_online_mask(&sc, final_mask);
+            if (final_mask) pmic_chg = 0U;
         }
 
         /* Evaluate JEITA thermal safety; apply allowlisted VINDPM/ICL/ICHG/CHG_EN/WD_RST while external VBUS is online */

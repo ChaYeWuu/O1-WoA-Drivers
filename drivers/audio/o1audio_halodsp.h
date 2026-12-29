@@ -701,9 +701,13 @@ static inline void o1halo_cs35l43_config_dsp_muxes(const O1AudOps *ops, const O1
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1_SR_TX1, 0x01010101u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1_SR_TX2, 0x00000101u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1RX1_INPUT, CS35L43_SRC_ASPRX1);
-    /* Exact match to stock jinghu audio_route_config.xml: WUL/WUR (I2C0 0x40/0x41) use ASPRX2 (0x09), WDL/WDR use ASPRX1 (0x08) */
-    (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1RX2_INPUT,
-                        (b == 0u && (a == 0x40u || a == 0x41u)) ? 0x09u : CS35L43_SRC_ASPRX1);
+    /* Exact match to stock audio_route_config.xml:
+     *   - dijun:  B (I2C0 0x40) & T (I2C0 0x42) BOTH use DSP RX2 = ASPRX2 (0x09)
+     *   - jinghu: WUL/WUR (I2C0 0x40/0x41) use ASPRX2 (0x09), WDL/WDR (I2C1) use ASPRX1 (0x08) */
+    uint32_t rx2_src = (st && st->target_id == O1AUDIO_TARGET_ID_DIJUN)
+                     ? 0x09u
+                     : ((b == 0u && (a == 0x40u || a == 0x41u)) ? 0x09u : CS35L43_SRC_ASPRX1);
+    (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1RX2_INPUT, rx2_src);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1RX3_INPUT, CS35L43_SRC_VBSTMON);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1RX4_INPUT, CS35L43_SRC_IMON);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_DSP1RX5_INPUT, CS35L43_SRC_VMON);

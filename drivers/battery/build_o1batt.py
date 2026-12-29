@@ -30,12 +30,12 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-SUITE_DIR  = SCRIPT_DIR.parent
-SRC_DIR    = SUITE_DIR / "src"
-TESTS_DIR  = SUITE_DIR / "tests"
+SUITE_DIR  = SCRIPT_DIR if (SCRIPT_DIR / "o1batt.c").exists() else SCRIPT_DIR.parent
+SRC_DIR    = SUITE_DIR if (SUITE_DIR / "o1batt.c").exists() else (SUITE_DIR / "src")
+TESTS_DIR  = SUITE_DIR if (SUITE_DIR / "test_o1batt_v2.c").exists() else (SUITE_DIR / "tests")
 BUILD_DIR  = SUITE_DIR / "build"
 OUT_DIR    = SUITE_DIR / "out"
-EXPORTS_DB = SUITE_DIR.parent / "verification" / "arm64_system_exports.json"
+EXPORTS_DB = Path(os.environ.get("O1_EXPORTS_DB", str(SUITE_DIR.parent / "verification" / "arm64_system_exports.json")))
 
 LLVM_BIN     = Path(r"C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\native\llvm\bin")
 CLANG        = LLVM_BIN / "clang.exe"
@@ -44,7 +44,7 @@ LLVM_LIB     = LLVM_BIN / "llvm-lib.exe"
 LLVM_READOBJ = LLVM_BIN / "llvm-readobj.exe"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump.exe"
 
-O1_THUMBPRINT = "C0E224008A922ACA6E0DD1D8B97A7057B58D99C2"
+O1_THUMBPRINT = os.environ.get("O1_THUMBPRINT", "")
 
 NTOSKRNL_SYMS = [
     "ExAllocatePool2",
@@ -162,8 +162,20 @@ def patch_pe_checksum(pe_path: Path) -> int:
 
 
 def run_host_unit_tests(k32_x64_lib: Path) -> None:
-    print("[1/6] Compiling & running Host Unit Tests (native Windows x64)...")
+    test_v2 = TESTS_DIR / "test_o1batt_v2.c"
     test_src = TESTS_DIR / "test_o1batt_core.c"
+    if test_v2.exists():
+        print("[1/6] Compiling & running Host Unit Tests (test_o1batt_v2.c via WSL clang)...")
+        def _wsl(p: Path) -> str:
+            s = str(p.resolve()).replace("\\", "/")
+            return f"/mnt/{s[0].lower()}{s[2:]}" if len(s) >= 2 and s[1] == ":" else s
+        exe_wsl = _wsl(BUILD_DIR / "test_o1batt_v2")
+        cmd = f"clang -O2 -std=c11 -Wall -Wextra -Werror -I'{_wsl(SRC_DIR)}' '{_wsl(test_v2)}' -o '{exe_wsl}' && '{exe_wsl}'"
+        proc = run(["wsl", "-e", "bash", "-lc", cmd])
+        for ln in proc.stdout.splitlines():
+            print("  " + ln)
+        return
+    print("[1/6] Compiling & running Host Unit Tests (native Windows x64)...")
     test_obj = BUILD_DIR / "test_o1batt_core.obj"
     test_exe = BUILD_DIR / "test_o1batt_core.exe"
 

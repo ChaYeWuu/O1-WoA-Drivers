@@ -90,15 +90,32 @@ extern "C" {
 #define O1DP_HSS1_DP_PLL_LOCK_BIT    (1u << 0)
 
 /* ---- ComboPHY TCA (0xE1840000, verified from xr-usb-combophy.c) ---- */
+#define O1DP_TCA_CLK_RST             0x000u
 #define O1DP_TCA_INTR_EN             0x004u
 #define O1DP_TCA_INTR_STS            0x008u
 #define O1DP_TCA_GCFG                0x010u
 #define O1DP_TCA_TCPC                0x014u
+#define O1DP_TCA_SYSMODE_CFG         0x018u
+#define O1DP_TCA_CTRLSSYNC_CFG0      0x020u
 #define O1DP_TCA_CTRLSSYNC_CFG1      0x024u
 #define O1DP_TCA_CTRLSSYNC_DBG0      0x028u
+#define O1DP_TCA_CTRLSSYNC_DBG1      0x02Cu
 #define O1DP_TCA_CTRLSSYNC_DBG2      0x030u
+#define O1DP_TCA_VBUS_CTRL           0x040u
+#define O1DP_TCA_VBUS_STS            0x044u
+#define O1DP_TCA_INFO                0x048u
 #define O1DP_TCA_PSTATE_0            0x050u
 #define O1DP_TCA_PSTATE_1            0x054u
+
+#define O1DP_TCA_GCFG_OP_MODE_MASK   0x03u
+#define O1DP_TCA_GCFG_OP_SYSMODE     0x00u
+#define O1DP_TCA_GCFG_OP_CTRL_SYNC   0x01u
+#define O1DP_TCA_GCFG_AUTO_MODE_EN   (1u << 12)
+#define O1DP_TCA_SYSMODE_CONN_MASK   0x03u
+#define O1DP_TCA_SYSMODE_TYPEC_FLIP  (1u << 2)
+#define O1DP_TCA_SYSMODE_TYPEC_DIS   (1u << 3)
+#define O1DP_SCTRL_OBS_DPALT_DIS     (1u << 22)
+#define O1DP_SCTRL_OBS_DPALT_DP4     (1u << 23)
 
 #define O1DP_TCA_XA_ACK_EVT          (1u << 0)
 #define O1DP_TCA_XA_TIMEOUT_EVT      (1u << 1)
@@ -106,7 +123,10 @@ extern "C" {
 #define O1DP_TCA_TCPC_MUX_MASK       0x07u
 #define O1DP_TCA_TCPC_ORIENT_BIT     (1u << 3)
 #define O1DP_TCA_TCPC_VALID_BIT      (1u << 4)
+#define O1DP_TCA_DBG0_SS_RXDET_ACK   (1u << 0) /* Verified live on dijun v1.0.0.13: DBG2 bit0|16 flips DBG0 bit0 & fires XA_ACK_EVT! */
 #define O1DP_TCA_DBG0_DPALT_DIS      (1u << 1)
+#define O1DP_TCA_DBG2_RXDET_ACK_EN   (1u << 0)
+#define O1DP_TCA_DBG2_RXDET_ACK_VAL  (1u << 16)
 #define O1DP_TCA_DBG2_DPALT_EN       (1u << 2)
 #define O1DP_TCA_DBG2_DPALT_VAL      (1u << 18)
 #define O1DP_TCA_UPCS_PHYSTATUS_MASK ((1u << 8) | (1u << 24))
@@ -208,6 +228,7 @@ typedef enum {
     O1DP_BLK_DP_SCTRL = 3,
     O1DP_BLK_MSGBUS   = 4,
     O1DP_BLK_DP_TMG   = 5,
+    O1DP_BLK_COMBO_APB = 6,
     O1DP_BLK_COUNT
 } O1DpMmioBlock;
 
@@ -270,7 +291,7 @@ typedef struct {
     uint8_t       trained_lanes;
     uint8_t       vswing[4];
     uint8_t       preemp[4];
-    uint8_t       edid[256];
+    uint8_t       edid[512];
     uint32_t      edid_blocks;
     uint32_t      dp_pll_locked;
     uint32_t      dp_pll_rate_hz;
@@ -396,8 +417,8 @@ static inline O1DpStatus o1dp_ps5169_init_and_configure(
  * 2. ComboPHY TCA Mode Toggle (0xE1840000, verified from xr-usb-combophy.c)
  * ========================================================================= */
 
-static inline O1DpStatus o1dp_tca_wait_ack(const O1DpOps *ops) {
-    for (uint32_t i = 0; i < 500u; ++i) {
+static inline O1DpStatus o1dp_tca_wait_ack_ms(const O1DpOps *ops, uint32_t max_ms) {
+    for (uint32_t i = 0; i < max_ms; ++i) {
         uint32_t sts = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS);
         if (sts & O1DP_TCA_XA_TIMEOUT_EVT) {
             (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS, O1DP_TCA_XA_TIMEOUT_EVT);
@@ -412,9 +433,130 @@ static inline O1DpStatus o1dp_tca_wait_ack(const O1DpOps *ops) {
     return O1DP_ERR_TCA_TIMEOUT;
 }
 
-static inline O1DpStatus o1dp_tca_toggle_mode_ex(const O1DpOps *ops, O1DpComboMode mode, uint8_t orientation, int fresh_boot) {
+static inline O1DpStatus o1dp_tca_wait_ack(const O1DpOps *ops) {
+    return o1dp_tca_wait_ack_ms(ops, 500u);
+}
+
+typedef struct {
+    uint32_t dbg0_before;
+    uint32_t dbg0_after;
+    uint32_t dbg2_wr_mask;
+    uint32_t dbg2_chg_mask;
+    int32_t  rxdet_ack_bit;
+    uint32_t rxdet_override;
+    uint32_t xa_ack_ovrd;
+    uint32_t d0_val1[9];
+} O1DpTcaDbg2Probe;
+
+/* Self-discover which bit(s) in TCA_CTRLSSYNC_DBG2 (0x30) override USB3 handshake inputs
+ * when UEFI booted DWC3 in USB2-only mode (USB_PIPE_PCLK_SEL=1).
+ * Safe & zero-op when DBG0 bit 5 is already 1 (normal USB3 DWC3 boot). */
+static inline void o1dp_tca_probe_dbg2_rxdet(const O1DpOps *ops, O1DpTcaDbg2Probe *out) {
+    O1DpTcaDbg2Probe p;
+    for (uint32_t i = 0; i < 9u; ++i) p.d0_val1[i] = 0u;
+    p.dbg0_before = 0u; p.dbg0_after = 0u; p.dbg2_wr_mask = 0u; p.dbg2_chg_mask = 0u;
+    p.rxdet_ack_bit = -1; p.rxdet_override = 0u; p.xa_ack_ovrd = 0u;
+    if (!ops || !ops->mmio_rd32 || !ops->mmio_wr32 || !ops->delay_us) {
+        if (out) *out = p;
+        return;
+    }
+    p.dbg0_before = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG0);
+    p.dbg0_after  = p.dbg0_before;
+    uint32_t orig_dbg2 = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2);
+    if ((p.dbg0_before & O1DP_TCA_DBG0_SS_RXDET_ACK) != 0u) {
+        if ((orig_dbg2 & (O1DP_TCA_DBG2_RXDET_ACK_EN | O1DP_TCA_DBG2_RXDET_ACK_VAL)) ==
+            (O1DP_TCA_DBG2_RXDET_ACK_EN | O1DP_TCA_DBG2_RXDET_ACK_VAL)) {
+            p.rxdet_ack_bit  = 0;
+            p.rxdet_override = O1DP_TCA_DBG2_RXDET_ACK_EN | O1DP_TCA_DBG2_RXDET_ACK_VAL;
+        }
+        if (out) *out = p;
+        return; /* DWC3 already acked or our DBG2 bit0 override is already latched */
+    }
+    /* Pass 1: active-high VAL=1 (matches DPALT_DIS_CTRL_EN=BIT(2), VAL=BIT(18)) */
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        if (k == 2u) {
+            p.dbg2_wr_mask |= (1u << 2);
+            uint32_t pair2 = O1DP_TCA_DBG2_DPALT_EN | O1DP_TCA_DBG2_DPALT_VAL;
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, (orig_dbg2 & ~pair2) | pair2);
+            ops->delay_us(ops->ctx, 20u);
+            p.d0_val1[2] = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG0);
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, orig_dbg2);
+            ops->delay_us(ops->ctx, 10u);
+            continue;
+        }
+        uint32_t pair = (1u << k) | (1u << (k + 16u));
+        (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, (orig_dbg2 & ~pair) | pair);
+        ops->delay_us(ops->ctx, 20u);
+        uint32_t rb = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2);
+        uint32_t d0 = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG0);
+        if (k < 9u) p.d0_val1[k] = d0;
+        if (rb & (1u << k)) p.dbg2_wr_mask |= (1u << k);
+        if (d0 != p.dbg0_before) p.dbg2_chg_mask |= (1u << k);
+        if (p.rxdet_ack_bit < 0 && (d0 & O1DP_TCA_DBG0_SS_RXDET_ACK) != 0u) {
+            p.rxdet_ack_bit  = (int32_t)k;
+            p.rxdet_override = pair;
+        }
+        (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, orig_dbg2);
+        ops->delay_us(ops->ctx, 10u);
+    }
+
+    /* Pass 2: if DBG0 bit 5 did not flip, probe which DBG2 override subset completes the pending
+     * NC handshake (XA_ACK_EVT in TCA_INTR_STS) when combined with DPALT_DIS_CTRL=1! */
+    if (p.rxdet_override == 0u && p.dbg2_chg_mask != 0u) {
+        uint32_t chg_pairs = (p.dbg2_chg_mask & 0xFFFFu) | ((p.dbg2_chg_mask & 0xFFFFu) << 16);
+        uint32_t wr_no2 = p.dbg2_wr_mask & ~(1u << 2);
+        uint32_t wr_pairs = (wr_no2 & 0xFFFFu) | ((wr_no2 & 0xFFFFu) << 16);
+        uint32_t cands[12];
+        uint32_t nc = 0u;
+        for (uint32_t k = 0u; k < 9u; ++k) {
+            if (p.dbg2_chg_mask & (1u << k)) cands[nc++] = (1u << k) | (1u << (k + 16u));
+        }
+        if (nc < 12u) cands[nc++] = chg_pairs;
+        if (nc < 12u && wr_pairs != chg_pairs) cands[nc++] = wr_pairs;
+
+        for (uint32_t ci = 0u; ci < nc; ++ci) {
+            uint32_t ov = cands[ci];
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2,
+                            ov | O1DP_TCA_DBG2_DPALT_EN | O1DP_TCA_DBG2_DPALT_VAL);
+            ops->delay_us(ops->ctx, 2000u);
+            uint32_t sts = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS);
+            if (sts & O1DP_TCA_XA_ACK_EVT) {
+                p.rxdet_override = ov;
+                p.xa_ack_ovrd    = ov;
+                break;
+            }
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, orig_dbg2);
+            ops->delay_us(ops->ctx, 50u);
+        }
+    }
+
+    if (p.rxdet_override != 0u) {
+        if (p.rxdet_ack_bit >= 0) {
+            uint32_t mask = (1u << (uint32_t)p.rxdet_ack_bit) | (1u << ((uint32_t)p.rxdet_ack_bit + 16u));
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, (orig_dbg2 & ~mask) | p.rxdet_override);
+        } else {
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2,
+                            p.rxdet_override | O1DP_TCA_DBG2_DPALT_EN | O1DP_TCA_DBG2_DPALT_VAL);
+        }
+        ops->delay_us(ops->ctx, 20u);
+    }
+    p.dbg0_after = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG0);
+    if (out) *out = p;
+}
+
+static inline O1DpStatus o1dp_tca_toggle_mode_diag(
+    const O1DpOps *ops, O1DpComboMode mode, uint8_t orientation, int fresh_boot, O1DpTcaDbg2Probe *probe_out)
+{
     if (!ops || !ops->mmio_rd32 || !ops->mmio_wr32 || !ops->delay_us) return O1DP_ERR_INVALID_ARG;
     if ((uint32_t)mode > (uint32_t)O1DP_COMBO_USB_DP) return O1DP_ERR_INVALID_ARG;
+
+    /* Always ensure TCA_GCFG is in CTRL_SYNC_MODE (OP_MODE=1, AUTO_MODE_EN=1) */
+    uint32_t gcfg = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_GCFG);
+    if ((gcfg & O1DP_TCA_GCFG_OP_MODE_MASK) != O1DP_TCA_GCFG_OP_CTRL_SYNC ||
+        (gcfg & O1DP_TCA_GCFG_AUTO_MODE_EN) == 0u) {
+        gcfg = (gcfg & ~O1DP_TCA_GCFG_OP_MODE_MASK) | O1DP_TCA_GCFG_OP_CTRL_SYNC | O1DP_TCA_GCFG_AUTO_MODE_EN;
+        (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_GCFG, gcfg);
+    }
 
     /* Wait UPCS PHYSTATUS not all-1 */
     int ready = 0;
@@ -432,11 +574,26 @@ static inline O1DpStatus o1dp_tca_toggle_mode_ex(const O1DpOps *ops, O1DpComboMo
     uint32_t ie = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_EN);
     (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_EN, ie | O1DP_TCA_EVT_MASK);
 
-    if (fresh_boot) {
-        /* Fresh ComboPHY boot emits initial NC ACK automatically */
-        O1DpStatus st = o1dp_tca_wait_ack(ops);
-        if (st != O1DP_OK) return st;
-    } else {
+    /* If DWC3 is decoupled (USB2-only boot, DBG0 bit5 ss_rxdet_disable_ack==0), override via DBG2 */
+    O1DpTcaDbg2Probe probe;
+    o1dp_tca_probe_dbg2_rxdet(ops, &probe);
+    if (probe_out) *probe_out = probe;
+    uint32_t rxdet_ovrd = probe.rxdet_override;
+
+    if (fresh_boot || rxdet_ovrd != 0u) {
+        /* Complete pending NC handshake first (xr-usb-combophy.c:522):
+         * During NC mode, TCA asserts dpalt_disable=1 and waits for dpalt_disable_ack=1 & ss_rxdet_disable_ack=1! */
+        if (rxdet_ovrd != 0u) {
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2,
+                            rxdet_ovrd | O1DP_TCA_DBG2_DPALT_EN | O1DP_TCA_DBG2_DPALT_VAL);
+        }
+        (void)o1dp_tca_wait_ack_ms(ops, 200u);
+        uint32_t stale = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS);
+        if (stale & O1DP_TCA_EVT_MASK) {
+            (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS, stale & O1DP_TCA_EVT_MASK);
+        }
+    }
+    if (!fresh_boot) {
         /* Subsequent mode switch: clear stale status & explicitly transition to NC first */
         uint32_t stale = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS);
         if (stale & O1DP_TCA_EVT_MASK) {
@@ -444,10 +601,17 @@ static inline O1DpStatus o1dp_tca_toggle_mode_ex(const O1DpOps *ops, O1DpComboMo
         }
         uint32_t cur = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_TCPC);
         if ((cur & O1DP_TCA_TCPC_MUX_MASK) != O1DP_COMBO_NC) {
+            if (rxdet_ovrd != 0u) {
+                (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2,
+                                rxdet_ovrd | O1DP_TCA_DBG2_DPALT_EN | O1DP_TCA_DBG2_DPALT_VAL);
+            }
             uint32_t nc = (cur & ~(O1DP_TCA_TCPC_MUX_MASK | O1DP_TCA_TCPC_VALID_BIT)) | O1DP_TCA_TCPC_VALID_BIT;
             (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_TCPC, nc);
-            O1DpStatus st = o1dp_tca_wait_ack(ops);
-            if (st != O1DP_OK) return st;
+            (void)o1dp_tca_wait_ack_ms(ops, 250u);
+            stale = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS);
+            if (stale & O1DP_TCA_EVT_MASK) {
+                (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_INTR_STS, stale & O1DP_TCA_EVT_MASK);
+            }
         }
     }
 
@@ -455,6 +619,14 @@ static inline O1DpStatus o1dp_tca_toggle_mode_ex(const O1DpOps *ops, O1DpComboMo
         uint32_t d2 = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2);
         (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2,
                         d2 | O1DP_TCA_DBG2_DPALT_VAL | O1DP_TCA_DBG2_DPALT_EN);
+    } else if (mode == O1DP_COMBO_DP_4L || mode == O1DP_COMBO_USB_DP) {
+        /* CRITICAL (xr-usb-combophy.c:546-567): clear DPALT_DIS_CTRL override BEFORE writing TCA_TCPC=DP!
+         * Leaving BIT(2)|BIT(18) latched from NC completion blocks TCA from clearing DPALT_DIS! */
+        uint32_t d2 = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2);
+        d2 = (d2 & ~(O1DP_TCA_DBG2_DPALT_EN | O1DP_TCA_DBG2_DPALT_VAL)) | rxdet_ovrd;
+        (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, d2);
+        uint32_t cm = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
+        (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, cm & ~1u);
     }
 
     /* Program TCA_TCPC with desired mode, CC orientation, and VALID */
@@ -471,16 +643,108 @@ static inline O1DpStatus o1dp_tca_toggle_mode_ex(const O1DpOps *ops, O1DpComboMo
             }
             ops->delay_us(ops->ctx, 1000u);
         }
+        /* Deassert dpalt_disable_ack (VAL=0, EN=1) while preserving rxdet_ovrd */
         uint32_t d2 = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2);
-        d2 = (d2 & ~O1DP_TCA_DBG2_DPALT_VAL) | O1DP_TCA_DBG2_DPALT_EN;
+        d2 = (d2 & ~O1DP_TCA_DBG2_DPALT_VAL) | O1DP_TCA_DBG2_DPALT_EN | rxdet_ovrd;
         (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, d2);
+        uint32_t cm = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
+        (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, cm & ~1u);
     }
 
-    return o1dp_tca_wait_ack(ops);
+    O1DpStatus st = o1dp_tca_wait_ack(ops);
+    if (st != O1DP_OK && (mode == O1DP_COMBO_DP_4L || mode == O1DP_COMBO_USB_DP)) {
+        /* If hardware sensor confirms DPALT_DISABLE cleared (0), accept switch even without XA_ACK */
+        uint32_t obs = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS);
+        if ((obs & O1DP_SCTRL_OBS_DPALT_DIS) == 0u &&
+            (o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG0) & O1DP_TCA_DBG0_DPALT_DIS) == 0u) {
+            return O1DP_OK;
+        }
+    }
+    return st;
+}
+
+static inline O1DpStatus o1dp_tca_toggle_mode_ex(
+    const O1DpOps *ops, O1DpComboMode mode, uint8_t orientation, int fresh_boot)
+{
+    return o1dp_tca_toggle_mode_diag(ops, mode, orientation, fresh_boot, NULL);
 }
 
 static inline O1DpStatus o1dp_tca_toggle_mode(const O1DpOps *ops, O1DpComboMode mode, uint8_t orientation) {
     return o1dp_tca_toggle_mode_ex(ops, mode, orientation, 1);
+}
+
+/* Synopsys USB-C TCA System Configuration Mode (OP_MODE = 0 -> TCA_SYSMODE_CFG 0x18).
+ * Used when DWC3 USB3 controller is decoupled in UEFI USB2-only mode (PIPE_PCLK_SEL=1),
+ * preventing CTRL_SYNC_MODE from receiving ss_rxdet_disable_ack from DWC3.
+ * Directly configures the ComboPHY crossbar without disturbing Windows USB2 xHCI,
+ * and verifies activation via DP_SCTRL COMBO_PHY_OBSERVE (0x018) DPALT_DISABLE(bit22) & DPALT_DP4(bit23)! */
+static inline O1DpStatus o1dp_tca_sysmode_set(
+    const O1DpOps *ops, O1DpComboMode mode, uint8_t orientation, uint32_t *obs_out, uint32_t *sys_used_out)
+{
+    if (!ops || !ops->mmio_rd32 || !ops->mmio_wr32 || !ops->delay_us) return O1DP_ERR_INVALID_ARG;
+    if (mode != O1DP_COMBO_DP_4L && mode != O1DP_COMBO_USB_DP) return O1DP_ERR_INVALID_ARG;
+
+    int is_4lane = (mode == O1DP_COMBO_DP_4L);
+    uint32_t flip_bit = orientation ? O1DP_TCA_SYSMODE_TYPEC_FLIP : 0u;
+
+    /* 1. Clear DBG2 overrides & switch TCA_GCFG to OP_MODE = 0 (SYSMODE) with AUTO_MODE_EN = 0 */
+    (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_CTRLSSYNC_DBG2, 0u);
+    uint32_t gcfg = o1dp_rd32(ops, O1DP_BLK_TCA, O1DP_TCA_GCFG);
+    gcfg &= ~(O1DP_TCA_GCFG_OP_MODE_MASK | O1DP_TCA_GCFG_AUTO_MODE_EN);
+    (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_GCFG, gcfg);
+
+    /* 2. Sweep all 32 states of TCA_SYSMODE_CFG[5:0] for fixed TYPEC_FLIP (bit 2):
+     *    bit 3 = TYPEC_DISABLE (0 then 1), bits[5:4] = DPALT (proven bit4=DPALT_DP4 on dijun!),
+     *    bits[1:0] = CONN_MODE. Checks DP_SCTRL COMBO_PHY_OBSERVE bit 22 (DPALT_DISABLE==0) & bit 23 (DPALT_DP4). */
+    uint32_t order_4l[4] = { 2u, 1u, 3u, 0u };
+    uint32_t order_2l[4] = { 1u, 2u, 3u, 0u };
+    uint32_t hi_order[4] = { 0u, 1u, 3u, 2u };
+    const uint32_t *order = is_4lane ? order_4l : order_2l;
+    uint32_t best_obs = 0u, best_sys = 0u;
+    uint32_t fallback_obs = 0u, fallback_sys = 0u;
+    int matched = 0, has_fallback = 0;
+
+    for (uint32_t dis = 0u; dis < 2u && !matched; ++dis) {
+        uint32_t dis_bit = dis ? O1DP_TCA_SYSMODE_TYPEC_DIS : 0u;
+        for (uint32_t h = 0u; h < 4u && !matched; ++h) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint32_t sys_val = ((hi_order[h] & 3u) << 4) | dis_bit | flip_bit | (order[i] & O1DP_TCA_SYSMODE_CONN_MASK);
+                if (!dis) {
+                    (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_SYSMODE_CFG, O1DP_TCA_SYSMODE_TYPEC_DIS | flip_bit);
+                    ops->delay_us(ops->ctx, 100u);
+                }
+                (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_SYSMODE_CFG, sys_val);
+                ops->delay_us(ops->ctx, 2000u);
+
+                uint32_t obs = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS);
+                best_obs = obs;
+                best_sys = sys_val;
+                int dp_enabled = ((obs & O1DP_SCTRL_OBS_DPALT_DIS) == 0u);
+                int dp4_ok     = (!is_4lane || (obs & O1DP_SCTRL_OBS_DPALT_DP4) != 0u);
+                if (dp_enabled && dp4_ok) {
+                    matched = 1;
+                    break;
+                }
+                if (dp_enabled && !has_fallback) {
+                    has_fallback = 1;
+                    fallback_obs = obs;
+                    fallback_sys = sys_val;
+                }
+            }
+        }
+    }
+    /* Secondary fallback: apply any encoding that cleared DPALT_DISABLE (e.g. 2-lane DP) */
+    if (!matched && has_fallback) {
+        (void)o1dp_wr32(ops, O1DP_BLK_TCA, O1DP_TCA_SYSMODE_CFG, fallback_sys);
+        ops->delay_us(ops->ctx, 2000u);
+        best_obs = fallback_obs;
+        best_sys = fallback_sys;
+        matched = 1;
+    }
+
+    if (obs_out)      *obs_out      = best_obs;
+    if (sys_used_out) *sys_used_out = best_sys;
+    return matched ? O1DP_OK : O1DP_ERR_TCA_TIMEOUT;
 }
 
 /* =========================================================================
@@ -529,56 +793,133 @@ static inline O1DpStatus o1dp_sctrl_wait_phy_ready(const O1DpOps *ops, int is_4l
     return O1DP_ERR_PHY_BUSY_TIMEOUT;
 }
 
-static inline O1DpStatus o1dp_sctrl_restart_pll(const O1DpOps *ops, int is_4lane) {
-    uint32_t req_mask = is_4lane ? (3u << 1) : (1u << 2);
-    uint32_t ack_mask = is_4lane ? (3u << 24) : (1u << 25);
+static inline O1DpStatus o1dp_sctrl_pll_request(const O1DpOps *ops, int is_4lane, uint32_t req) {
+    uint32_t shift = is_4lane ? 3u : 5u;
+    uint32_t mask  = is_4lane ? (0xFu << 3) : (0x3u << 5);
+    uint32_t val   = is_4lane ? (((req & 3u) << 2) | (req & 3u)) : (req & 3u);
+    uint32_t ack_shift = is_4lane ? 26u : 28u;
+    uint32_t ack_mask  = is_4lane ? (0xFu << 26) : (0x3u << 28);
+
     uint32_t c = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, c | req_mask);
-    for (uint32_t i = 0; i < 1000u; ++i) {
-        if ((o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS) & ack_mask) == ack_mask) {
-            (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, c & ~req_mask);
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, (c & ~mask) | (val << shift));
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        uint32_t obs = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS);
+        if (((obs & ack_mask) >> ack_shift) == val) {
             return O1DP_OK;
         }
-        ops->delay_us(ops->ctx, 10u);
+        ops->delay_us(ops->ctx, 100u);
     }
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, c & ~req_mask);
     return O1DP_ERR_PLL_TIMEOUT;
 }
 
-static inline O1DpStatus o1dp_sctrl_init(const O1DpOps *ops, int is_4lane, uint8_t orientation) {
-    /* Deassert DPTX controller + ext_sdp + VG resets */
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_RST_DEASSERT, 0x43u);
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PD_SYNC_BYPASS, 1u);
-
-    /* Configure AUX orientation & enable: bits[7:6]=2, bit10=1, bits[3:0]=1, bit9=aux_en, bit4=orient */
-    uint32_t aux = (1u << 10) | (1u << 9) | (2u << 6) | (orientation ? (1u << 4) : 0u) | 1u;
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_AUX_CTRL, aux);
-
-    /* Request max_pclk = 3 & wait ack */
-    uint32_t pclk_req = is_4lane ? ((3u << 3) | (3u << 5)) : (3u << 5);
-    uint32_t pclk_ack = is_4lane ? (0xFu << 26) : (3u << 28);
-    uint32_t c = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, (c & ~(0xFu << 3)) | pclk_req);
-    for (uint32_t i = 0; i < 1000u; ++i) {
-        if ((o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS) & pclk_ack) == pclk_ack) {
+static inline O1DpStatus o1dp_sctrl_restart_pll(const O1DpOps *ops, int is_4lane) {
+    /* Verified verbatim from xring_drm dp_hw_sctrl_ops.c (_dp_hw_sctrl_restart_combo_phy_pll):
+     * 1. Wait PCLKCHANGEOK == 1 (obs[25:24] for 4L, obs[25] for 2L)
+     * 2. maxpclkreq 0b10 (PLL_OFF_REF_CLK_ON) -> wait ack
+     * 3. maxpclkreq 0b11 (PLL_ON_REF_CLK_ON)  -> wait ack
+     * 4. Assert PCLKCHANGEACK (cfg[2:1] for 4L, cfg[2] for 2L) = 1
+     * 5. Wait PCLKCHANGEOK == 0 -> clear PCLKCHANGEACK = 0 */
+    uint32_t ok_mask  = is_4lane ? (3u << 24) : (1u << 25);
+    uint32_t ack_mask = is_4lane ? (3u << 1)  : (1u << 2);
+    int ok = 0;
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS) & ok_mask) == ok_mask) {
+            ok = 1;
             break;
         }
-        ops->delay_us(ops->ctx, 10u);
+        ops->delay_us(ops->ctx, 100u);
     }
+    if (!ok) return O1DP_ERR_PLL_TIMEOUT;
 
-    /* Assert HPD trigger into DPTX */
-    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_HPD_TRIG, 1u);
+    ops->delay_us(ops->ctx, 2000u);
+    O1DpStatus st = o1dp_sctrl_pll_request(ops, is_4lane, 2u);
+    if (st != O1DP_OK) return st;
+    ops->delay_us(ops->ctx, 2000u);
+    st = o1dp_sctrl_pll_request(ops, is_4lane, 3u);
+    if (st != O1DP_OK) return st;
+    ops->delay_us(ops->ctx, 2000u);
 
-    /* DPTX soft reset & CCTL defaults (AUX_WAIT_TIMEOUT=1, FAST_LT=0) */
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_SOFT_RESET_CTRL, 0x3Fu);
+    uint32_t c = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, c | ack_mask);
+
+    ok = 0;
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_PHY_STATUS) & ok_mask) == 0u) {
+            ok = 1;
+            break;
+        }
+        ops->delay_us(ops->ctx, 100u);
+    }
+    ops->delay_us(ops->ctx, 2000u);
+    c = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, c & ~ack_mask);
+    return ok ? O1DP_OK : O1DP_ERR_PLL_TIMEOUT;
+}
+
+static inline void o1dp_sctrl_prepare_combo_mode(const O1DpOps *ops, int is_4lane) {
+    /* Verified from dp_power.c (dp_power_on) + dp_hw_ctrl.c (dp_hw_ctrl_prepare_combo_mode):
+     * 1. Release all DPTX controller + PHY + Lane0..3 resets (0xFC)
+     * 2. CRITICAL: DPALT_DISABLE_ACK (0x0F4 bit 0) MUST BE 0 (DP_COMBO_MODE_ACK_ENABLE)!
+     *    Setting bit 0 to 1 tells ComboPHY TCA that DPAlt is DISABLED and causes TCA -5 timeout!
+     * 3. Keep max_pclk_req = 0 (PLL_OFF_REF_CLK_OFF), AUX PWDNB = 0, PHY_LANES = 4-lane */
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_RST_DEASSERT, 0xFCu);
+    ops->delay_us(ops->ctx, 20u);
+    uint32_t cm = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
+    cm &= ~(1u | (0xFu << 3)); /* DPALT_DISABLE_ACK = 0 (ENABLE), max_pclk_req = 0 */
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, cm);
+    /* AUX disabled during combo mode switch (hys=1, vod=1, ctrl=1, pwdnb=0, swap=0) */
+    uint32_t aux = (1u << 10) | (1u << 6) | 1u;
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_AUX_CTRL, aux);
+    /* DPTX PHYIF_CTRL lane count = 4-lane (2 << 6) or 2-lane (1 << 6) */
+    uint32_t phy = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL);
+    phy = (phy & ~(3u << 6)) | ((is_4lane ? 2u : 1u) << 6);
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
+}
+
+static inline O1DpStatus o1dp_sctrl_init(const O1DpOps *ops, int is_4lane, uint8_t orientation) {
+    (void)orientation; /* HL5281/FSA4480 already handles SBU1/SBU2 swap; keep DP_AUX_DP_DN_SWAP=0! */
+    /* Verified verbatim from dp_hpd.c (dp_hpd_hardware_prepare):
+     * 1. Ensure DPTX SCTRL resets released (0xFC) and DPALT_DISABLE_ACK=0
+     * 2. DPTX soft reset PHY(bit1)|AUX(bit4)|CTRL(bit0) = 0x13 & wait PHY ready
+     * 3. pll_request(DP_MAXPCLKREQ_PLL_ON_REF_CLK_ON = 3) & wait ack
+     * 4. aux_enable(true): hys=1(<<6), vod=1(<<10), ctrl=1, pwdnb=1(<<9), swap=0
+     * 5. Set per-lane power mode = POWER_ON (0) & wait PHY ready
+     * 6. HPD trigger = 1, CCTL defaults (AUX_WAIT_TIMEOUT=1, FAST_LT=0), enable AUX intr
+     * 7. Wait 100 ms per Synopsys spec for AUX hardware startup */
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_RST_DEASSERT, 0xFCu);
+    uint32_t cm = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL);
+    cm &= ~1u; /* DPALT_DISABLE_ACK = 0 (ENABLE) */
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_COMBO_CTRL, cm);
+
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_SOFT_RESET_CTRL, 0x13u);
     ops->delay_us(ops->ctx, 20u);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_SOFT_RESET_CTRL, 0u);
     O1DpStatus st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
     if (st != O1DP_OK) return st;
 
+    (void)o1dp_sctrl_pll_request(ops, is_4lane, 3u);
+
+    uint32_t aux = (1u << 10) | (1u << 9) | (1u << 6) | 1u;
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_AUX_CTRL, aux);
+
+    uint32_t phy = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL);
+    phy &= ~(0xFu << 17); /* POWER_ON = 0 */
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
+    st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
+    if (st != O1DP_OK) return st;
+
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_HPD_TRIG, 1u);
+
     uint32_t cctl = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_CCTL);
     cctl = (cctl & ~O1DP_CCTL_FAST_LT_EN) | O1DP_CCTL_AUX_WAIT_TIMEOUT;
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_CCTL, cctl);
+
+    /* Enable AUX_REPLY_EVENT(bit1) & AUX_CMD_INVALID(bit3) status reporting in GEN_INT */
+    uint32_t ie = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT_EN);
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT_EN, ie | (1u << 1) | (1u << 3));
+
+    /* Mandatory Synopsys DWC DPTX spec delay for AUX hardware startup */
+    ops->delay_us(ops->ctx, 100000u);
     return O1DP_OK;
 }
 
@@ -616,58 +957,76 @@ static inline void o1dp_msgbus_set_lane_eq(
     de = (de & ~0x3Fu) | (preemp & 0x3Fu);
     (void)o1dp_wr32(ops, O1DP_BLK_MSGBUS, kDeempOff[lane], de);
 
-    /* Main/post/pre cursor table (safe baseline from jinghu DT signal-table) */
+    /* Main/post/pre cursor table in ComboPHY APB CR space (0xE1800000, verified dp_hw_msgbus_ops.c) */
     uint32_t main_c = (vswing >= 2u) ? 0x46u : 0x38u;
     uint32_t post_c = (preemp == 0u) ? 0x00u : ((preemp == 1u) ? 0x0Cu : 0x18u);
-    (void)o1dp_wr32(ops, O1DP_BLK_MSGBUS, kMainOff[ori][lane], 0x4000u | ((main_c & 0x7Fu) << 7) | (post_c & 0x7Fu));
-    uint32_t pr = o1dp_rd32(ops, O1DP_BLK_MSGBUS, kPreOff[ori][lane]);
-    (void)o1dp_wr32(ops, O1DP_BLK_MSGBUS, kPreOff[ori][lane], pr & ~0x7Fu);
+    (void)o1dp_wr32(ops, O1DP_BLK_COMBO_APB, kMainOff[ori][lane], 0x4000u | ((main_c & 0x7Fu) << 7) | (post_c & 0x7Fu));
+    uint32_t pr = o1dp_rd32(ops, O1DP_BLK_COMBO_APB, kPreOff[ori][lane]);
+    (void)o1dp_wr32(ops, O1DP_BLK_COMBO_APB, kPreOff[ori][lane], pr & ~0x7Fu);
 }
 
-static inline O1DpStatus o1dp_ctrl_set_rate_lanes(
-    const O1DpOps *ops, int is_4lane, O1DpLinkRate rate, uint8_t lanes)
+static inline O1DpStatus o1dp_ctrl_set_rate_lanes_ex(
+    const O1DpOps *ops, int is_4lane, O1DpLinkRate rate, uint8_t lanes, O1DpLinkRate *last_rate_io)
 {
     if (lanes != 1u && lanes != 2u && lanes != 4u) return O1DP_ERR_INVALID_ARG;
     if (!is_4lane && lanes == 4u) lanes = 2u;
-    if (rate > O1DP_RATE_HBR2) rate = O1DP_RATE_HBR2; /* jinghu DT max-link-rate = 2 (HBR2) */
+    if (rate > O1DP_RATE_HBR2) rate = O1DP_RATE_HBR2; /* DT max-link-rate = 2 (HBR2) */
 
     uint32_t lane_enc = (lanes == 4u) ? 2u : ((lanes == 2u) ? 1u : 0u);
     uint32_t xmit_mask = (1u << lanes) - 1u;
 
-    /* 1. Disable XMIT & pattern 0 */
+    /* 1. Disable XMIT & pattern 0 (TPS_IDLE) */
     uint32_t phy = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL);
     phy &= ~((0xFu << 8) | 0xFu);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
 
-    /* 2. Put PHY in P2 for rate change */
-    phy = (phy & ~(0xFu << 17)) | (2u << 17);
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
-    O1DpStatus st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
-    if (st != O1DP_OK) return st;
-    ops->delay_us(ops->ctx, 5000u);
-
-    /* 3. Program link rate & lane count (temporarily >=2 during rate change if requesting 1 lane) */
-    phy = (phy & ~((3u << 4) | (3u << 6))) | (((uint32_t)rate & 3u) << 4) | ((lanes == 1u ? 1u : lane_enc) << 6);
+    /* 2. Set lane count (temporarily 2 if requesting 1 lane during rate change) */
+    phy = (phy & ~(3u << 6)) | ((lanes == 1u ? 1u : lane_enc) << 6);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
 
-    /* 4. Restart ComboPHY PLL & return to P0 */
-    st = o1dp_sctrl_restart_pll(ops, is_4lane);
-    if (st != O1DP_OK) return st;
-    phy &= ~(0xFu << 17); /* P0 */
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
-    st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
-    if (st != O1DP_OK) return st;
+    /* 3. Only run P2 -> PHY_RATE -> restart_pll -> P0 if rate changed (dp_hw_ctrl.c:77)!
+     *    If rate == last_rate, pclkchange_ok will not assert. */
+    int need_rate_change = (!last_rate_io || *last_rate_io != rate);
+    if (need_rate_change) {
+        O1DpStatus st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
+        if (st != O1DP_OK) return st;
+        phy = (phy & ~(0xFu << 17)) | (2u << 17); /* P2 */
+        (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
+        st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
+        if (st != O1DP_OK) return st;
+        ops->delay_us(ops->ctx, 5000u);
+
+        phy = (phy & ~(3u << 4)) | (((uint32_t)rate & 3u) << 4);
+        (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
+
+        st = o1dp_sctrl_restart_pll(ops, is_4lane);
+        if (st != O1DP_OK) return st;
+        if (last_rate_io) *last_rate_io = rate;
+
+        st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
+        if (st != O1DP_OK) return st;
+        phy &= ~(0xFu << 17); /* P0 */
+        (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
+        st = o1dp_sctrl_wait_phy_ready(ops, is_4lane);
+        if (st != O1DP_OK) return st;
+    }
 
     if (lanes == 1u) {
         phy &= ~(3u << 6);
         (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
     }
 
-    /* 5. Reserve unused lanes via MSGBUS & enable XMIT */
+    /* 4. Reserve unused lanes via MSGBUS & enable XMIT */
     o1dp_msgbus_reserve_lanes(ops, is_4lane, lanes);
     phy = (phy & ~(0xFu << 8)) | (xmit_mask << 8);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHYIF_CTRL, phy);
     return O1DP_OK;
+}
+
+static inline O1DpStatus o1dp_ctrl_set_rate_lanes(
+    const O1DpOps *ops, int is_4lane, O1DpLinkRate rate, uint8_t lanes)
+{
+    return o1dp_ctrl_set_rate_lanes_ex(ops, is_4lane, rate, lanes, NULL);
 }
 
 /* =========================================================================
@@ -696,18 +1055,31 @@ static inline O1DpStatus o1dp_aux_xfer(
                 (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_AUX_DATA0 + w * 4u, words[w]);
             }
         }
-        /* Clear any pending AUX_REPLY_EVENT (bit 3 in GEN_INT) & issue AUX_CMD */
-        (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT, (1u << 3));
+        /* Clear AUX_REPLY_EVENT (bit 1) & AUX_CMD_INVALID (bit 3) in GEN_INT & issue AUX_CMD */
+        (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT, (1u << 1) | (1u << 3));
         (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_AUX_CMD, o1dp_pack_aux_cmd(cmd, addr, len));
 
-        /* Poll AUX_STATUS: bit 16 = AUX_BUSY, bit 17 = TIMEOUT, bits[7:0] = reply status */
+        /* Poll GEN_INT AUX_REPLY_EVENT (bit 1) or AUX_STATUS bit 16 (AUX_REPLY_RECEIVED active-low) */
         uint32_t sts = 0;
         int done = 0;
-        for (uint32_t poll = 0; poll < 500u; ++poll) {
-            sts = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_AUX_STATUS);
-            if ((sts & (1u << 16)) == 0u) {
+        for (uint32_t poll = 0; poll < 3500u; ++poll) {
+            uint32_t gi = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT);
+            if (gi & (1u << 3)) {
+                (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT, (1u << 3));
+                return O1DP_ERR_INVALID_ARG;
+            }
+            if (gi & (1u << 1)) {
+                sts = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_AUX_STATUS);
+                (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_GEN_INT, (1u << 1));
                 done = 1;
                 break;
+            }
+            if (poll >= 5u) {
+                sts = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_AUX_STATUS);
+                if ((sts & (1u << 16)) == 0u) {
+                    done = 1;
+                    break;
+                }
             }
             ops->delay_us(ops->ctx, 10u);
         }
@@ -746,18 +1118,56 @@ static inline O1DpStatus o1dp_dpcd_write(const O1DpOps *ops, uint32_t addr, cons
 }
 
 static inline O1DpStatus o1dp_read_edid_block(const O1DpOps *ops, uint8_t block_idx, uint8_t out[128]) {
+    uint8_t seg = (uint8_t)(block_idx >> 1);
     uint8_t off = (uint8_t)((block_idx & 1u) * 128u);
+    if (seg > 0u) {
+        /* E-DDC segment pointer at I2C 0x30 (required for EDID blocks 2..3 such as DisplayID 240/270Hz) */
+        (void)o1dp_aux_xfer(ops, O1DP_AUX_CMD_I2C_WRITE | O1DP_AUX_CMD_I2C_MOT, 0x30u, &seg, 1u);
+    }
     O1DpStatus st = o1dp_aux_xfer(ops, O1DP_AUX_CMD_I2C_WRITE | O1DP_AUX_CMD_I2C_MOT, 0x50u, &off, 1u);
     if (st != O1DP_OK) return st;
 
     for (uint32_t pos = 0; pos < 128u; pos += 16u) {
-        uint8_t cmd = O1DP_AUX_CMD_I2C_READ | ((pos + 16u < 128u) ? O1DP_AUX_CMD_I2C_MOT : 0u);
-        st = o1dp_aux_xfer(ops, cmd, 0x50u, out + pos, 16u);
+        st = o1dp_aux_xfer(ops, O1DP_AUX_CMD_I2C_READ | O1DP_AUX_CMD_I2C_MOT, 0x50u, out + pos, 16u);
         if (st != O1DP_OK) return st;
     }
+    /* Send 0-length I2C_READ (MOT=0) to cleanly terminate I2C-over-AUX transaction (dp_aux.c) */
+    (void)o1dp_aux_xfer(ops, O1DP_AUX_CMD_I2C_READ, 0x50u, NULL, 0u);
     uint32_t sum = 0;
     for (uint32_t i = 0; i < 128u; ++i) sum += out[i];
     return ((sum & 0xFFu) == 0u) ? O1DP_OK : O1DP_ERR_EDID_BAD;
+}
+
+static inline O1DpStatus o1dp_read_edid_all(
+    const O1DpOps *ops, uint8_t *edid_buf, uint32_t max_blocks, uint32_t *blocks_out)
+{
+    if (!ops || !edid_buf || max_blocks == 0u) return O1DP_ERR_INVALID_ARG;
+    if (max_blocks > 4u) max_blocks = 4u;
+    if (blocks_out) *blocks_out = 0u;
+
+    O1DpStatus st = o1dp_read_edid_block(ops, 0u, edid_buf);
+    if (st != O1DP_OK) return st;
+
+    uint32_t want = 1u + (uint32_t)edid_buf[126];
+    if (want > max_blocks) want = max_blocks;
+    uint32_t got = 1u;
+    for (uint32_t b = 1u; b < want; ++b) {
+        if (o1dp_read_edid_block(ops, (uint8_t)b, edid_buf + b * 128u) == O1DP_OK) {
+            got = b + 1u;
+        } else {
+            break;
+        }
+    }
+    /* Sanitize Block 0 extension count + checksum if monitor declared more blocks than we could read,
+     * so Windows monitor.sys never rejects a truncated multi-block EDID! */
+    if (edid_buf[126] != (uint8_t)(got - 1u)) {
+        edid_buf[126] = (uint8_t)(got - 1u);
+        uint32_t sum = 0u;
+        for (uint32_t i = 0; i < 127u; ++i) sum += edid_buf[i];
+        edid_buf[127] = (uint8_t)((256u - (sum & 0xFFu)) & 0xFFu);
+    }
+    if (blocks_out) *blocks_out = got;
+    return O1DP_OK;
 }
 
 /* =========================================================================
@@ -826,11 +1236,12 @@ static inline O1DpStatus o1dp_link_train(const O1DpOps *ops, O1DpState *st) {
 
     /* Try descending link rates (HBR2 -> HBR -> RBR) at max_lanes for real-world cable resilience */
     O1DpStatus last_err = O1DP_ERR_LT_CR_FAIL;
+    O1DpLinkRate last_hw_rate = O1DP_RATE_RBR; /* Reset default in DWC DPTX */
     for (int r_try = (int)max_rate; r_try >= (int)O1DP_RATE_RBR; --r_try) {
         O1DpLinkRate rate = (O1DpLinkRate)r_try;
         uint8_t lanes = max_lanes;
 
-        rc = o1dp_ctrl_set_rate_lanes(ops, is_4lane, rate, lanes);
+        rc = o1dp_ctrl_set_rate_lanes_ex(ops, is_4lane, rate, lanes, &last_hw_rate);
         if (rc != O1DP_OK) { last_err = rc; continue; }
 
         uint8_t bw_lc[2] = { o1dp_rate_to_bw_code(rate), (uint8_t)(lanes | (st->enhanced_frame ? 0x80u : 0u)) };
@@ -852,11 +1263,15 @@ static inline O1DpStatus o1dp_link_train(const O1DpOps *ops, O1DpState *st) {
         int cr_ok = 0;
         for (uint32_t iter = 0; iter < 5u; ++iter) {
             uint8_t lane_set[4];
+            uint32_t tx_eq = 0u;
             for (uint8_t i = 0; i < lanes; ++i) {
                 o1dp_msgbus_set_lane_eq(ops, i, st->orientation, st->vswing[i], st->preemp[i]);
+                tx_eq |= ((uint32_t)(st->vswing[i] & 3u) << (6u * i + 2u)) |
+                         ((uint32_t)(st->preemp[i] & 3u) << (6u * i));
                 lane_set[i] = (uint8_t)((st->vswing[i] & 3u) | ((st->vswing[i] >= 3u) ? 0x04u : 0u) |
                                         ((st->preemp[i] & 3u) << 3) | ((st->preemp[i] >= 3u) ? 0x20u : 0u));
             }
+            (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHY_TX_EQ, tx_eq);
             (void)o1dp_dpcd_write(ops, O1DP_DPCD_TRAINING_LANE0_SET, lane_set, lanes);
             ops->delay_us(ops->ctx, 100u);
 
@@ -888,11 +1303,15 @@ static inline O1DpStatus o1dp_link_train(const O1DpOps *ops, O1DpState *st) {
         int eq_ok = 0;
         for (uint32_t iter = 0; iter < 5u; ++iter) {
             uint8_t lane_set[4];
+            uint32_t tx_eq = 0u;
             for (uint8_t i = 0; i < lanes; ++i) {
                 o1dp_msgbus_set_lane_eq(ops, i, st->orientation, st->vswing[i], st->preemp[i]);
+                tx_eq |= ((uint32_t)(st->vswing[i] & 3u) << (6u * i + 2u)) |
+                         ((uint32_t)(st->preemp[i] & 3u) << (6u * i));
                 lane_set[i] = (uint8_t)((st->vswing[i] & 3u) | ((st->vswing[i] >= 3u) ? 0x04u : 0u) |
                                         ((st->preemp[i] & 3u) << 3) | ((st->preemp[i] >= 3u) ? 0x20u : 0u));
             }
+            (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_PHY_TX_EQ, tx_eq);
             (void)o1dp_dpcd_write(ops, O1DP_DPCD_TRAINING_LANE0_SET, lane_set, lanes);
             ops->delay_us(ops->ctx, 400u);
 
@@ -923,6 +1342,75 @@ static inline O1DpStatus o1dp_link_train(const O1DpOps *ops, O1DpState *st) {
     return last_err;
 }
 
+/* Exact numerical link rate (Mbps) & link clock (kHz = Mbps * 1000 / 40) from stock dp_link.c */
+static inline uint32_t o1dp_link_rate_mbps(O1DpLinkRate rate) {
+    switch (rate) {
+    case O1DP_RATE_HBR3: return 8100u;
+    case O1DP_RATE_HBR2: return 5400u;
+    case O1DP_RATE_HBR:  return 2700u;
+    default:             return 1620u;
+    }
+}
+
+static inline uint32_t o1dp_link_clk_khz(O1DpLinkRate rate) {
+    switch (rate) {
+    case O1DP_RATE_HBR3: return 202500u;
+    case O1DP_RATE_HBR2: return 135000u;
+    case O1DP_RATE_HBR:  return 67500u;
+    default:             return 40500u;
+    }
+}
+
+/* Exact stock dp_display_update_maxpclk() formula (uncompressed RGB, FEC=0):
+ *   maxpclk_khz = (64000 * lane_count * link_rate_mbps) / (bpp * 80) */
+static inline uint32_t o1dp_calc_max_pclk_khz(O1DpLinkRate rate, uint8_t lanes, uint8_t bpc) {
+    if (lanes == 0u) return 0u;
+    uint64_t bpp = (bpc >= 10u) ? 30ULL : 24ULL;
+    uint64_t rate_mbps = (uint64_t)o1dp_link_rate_mbps(rate);
+    return (uint32_t)((64000ULL * (uint64_t)lanes * rate_mbps) / (bpp * 80ULL));
+}
+
+/* Exact stock dp_panel_calculate_tu() + dp_panel_calculate_init_threshold() + dp_hw_ctrl_set_timing() */
+static inline void o1dp_calc_video_params(
+    uint32_t pclk_khz, uint32_t hblank, O1DpLinkRate rate, uint8_t lanes, uint8_t bpc,
+    uint32_t *tu_out, uint32_t *tu_frac_out, uint32_t *init_thresh_out, uint32_t *hblank_int_out)
+{
+    uint64_t rate_mbps = (uint64_t)o1dp_link_rate_mbps(rate);
+    uint64_t link_clk  = (uint64_t)o1dp_link_clk_khz(rate);
+    uint64_t bpp       = (bpc >= 10u) ? 30ULL : 24ULL;
+    uint64_t lcnt      = (lanes > 0u) ? (uint64_t)lanes : 1ULL;
+
+    /* ts = (color_depth * pixel_clock_khz * 80) / (lane_count * link_rate_mbps) */
+    uint64_t ts = (bpp * (uint64_t)pclk_khz * 80ULL) / (lcnt * rate_mbps);
+    uint32_t valid_bytes = (uint32_t)(ts / 1000ULL);
+    uint32_t valid_frac  = (uint32_t)((ts / 100ULL) - ((uint64_t)valid_bytes * 10ULL));
+    if (valid_bytes > 64u) { valid_bytes = 64u; valid_frac = 0u; }
+    if (valid_bytes == 64u) valid_frac = 0u;
+
+    /* t1 (RGB): 8bpc -> (3000/16)*lanes = 187*lanes; 10bpc -> (4000/15)*lanes = 266*lanes */
+    uint32_t t1 = (bpc >= 10u) ? ((4000u / 15u) * (uint32_t)lcnt) : ((3000u / 16u) * (uint32_t)lcnt);
+    uint32_t t2 = (pclk_khz > 0u) ? (uint32_t)((link_clk * 2000ULL) / (uint64_t)pclk_khz) : 1000u;
+    uint32_t t3 = valid_bytes + ((valid_frac > 0u) ? 1u : 0u);
+    uint32_t init_th = (uint32_t)(((uint64_t)t1 * (uint64_t)t2 * (uint64_t)t3) / 1000000ULL);
+    if (init_th <= 16u || valid_bytes < 10u) init_th = 40u;
+    if (init_th > 511u) init_th = 511u;
+
+    /* Exact dp_hw_ctrl_set_timing: h_blank * link_clk_khz / pixel_clock_khz */
+    uint32_t hbi = (pclk_khz > 0u) ? (uint32_t)(((uint64_t)hblank * link_clk) / (uint64_t)pclk_khz) : hblank;
+
+    if (tu_out)          *tu_out          = valid_bytes;
+    if (tu_frac_out)     *tu_frac_out     = valid_frac;
+    if (init_thresh_out) *init_thresh_out = init_th;
+    if (hblank_int_out)  *hblank_int_out  = hbi & 0xFFFFu;
+}
+
+static inline void o1dp_ctrl_enable_video(const O1DpOps *ops, int enable) {
+    uint32_t vs = o1dp_rd32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VSAMPLE_CTRL);
+    if (enable) vs |= (1u << 5);
+    else        vs &= ~(1u << 5);
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VSAMPLE_CTRL, vs);
+}
+
 static inline O1DpStatus o1dp_configure_video_stream(
     const O1DpOps *ops, const O1DpState *st, const O1DpVideoTiming *t, int use_sctrl_vg)
 {
@@ -935,37 +1423,37 @@ static inline O1DpStatus o1dp_configure_video_stream(
     else              isrc &= ~(1u << 1);
     (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_IPI_SRC, isrc);
 
-    /* Quad-pixel mode (2 << 21), RGB 8bpc (mapping=0) or 10bpc (mapping=1), IPI_EN + VIDEO_EN */
-    uint32_t mapping = (t->bpc >= 10u) ? 1u : 0u;
-    uint32_t vsample = (2u << 21) | (mapping << 16) | (1u << 15) | (1u << 5);
+    /* Quad-pixel mode (2 << 21), RGB 8bpc (mapping=1) or 10bpc (mapping=2), VIDEO_MAPPING_IPI_EN=1.
+     * Keep VIDEO_STREAM_ENABLE (bit 5) = 1 for SCTRL_VG, or 0 for DPU_TMG until DP_TMG is enabled! */
+    uint32_t mapping = (t->bpc >= 10u) ? 2u : 1u;
+    uint32_t vsample = (2u << 21) | (mapping << 16) | (1u << 15) | (use_sctrl_vg ? (1u << 5) : 0u);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VSAMPLE_CTRL, vsample);
 
-    uint32_t vcfg0 = ((t->hsync_pos ? 1u : 0u) << 0) | ((t->vsync_pos ? 1u : 0u) << 1);
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG0, vcfg0);
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG1, (t->hactive << 16) | (t->hblank << 2));
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG2, (t->vblank << 16) | t->vactive);
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG3, (t->hsync << 16) | t->hfp);
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG4, (t->vsync << 16) | t->vfp);
+    /* VINPUT_POLARITY_CTRL (0x30C): ALWAYS 0x3 (active-high HSYNC & VSYNC, matching DP_TMG & SCTRL_VG) */
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG0, 0x3u);
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG1, (t->hactive << 16) | ((t->hblank & 0x3FFFu) << 2));
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG2, (t->vblank << 16) | (t->vactive & 0xFFFFu));
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG3, (t->hsync << 16) | (t->hfp & 0xFFFFu));
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG4, (t->vsync << 16) | (t->vfp & 0xFFFFu));
 
-    /* Compute Transfer Unit (TU) size for 64-symbol TU: tu = ceil(64 * pclk * bpp / (link_kbps * lanes)) */
-    uint64_t link_sym_khz = (st->trained_rate == O1DP_RATE_HBR2) ? 540000ULL :
-                            (st->trained_rate == O1DP_RATE_HBR)  ? 270000ULL : 162000ULL;
-    uint64_t bpp_bytes = (t->bpc >= 10u) ? 30ULL : 24ULL; /* bits per pixel */
-    uint64_t num = 64ULL * (uint64_t)t->pclk_khz * bpp_bytes;
-    uint64_t den = 8ULL * link_sym_khz * (uint64_t)st->trained_lanes;
-    uint32_t tu = (den > 0ULL) ? (uint32_t)((num + den - 1ULL) / den) : 32u;
-    if (tu < 4u) tu = 4u;
-    if (tu > 64u) tu = 64u;
-    uint32_t init_thresh = (tu < 60u) ? (tu / 2u + 8u) : 60u;
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG5, (init_thresh << 7) | (tu & 0x7Fu));
+    /* Exact stock TU + TU_FRAC + INIT_THRESHOLD (low+hi) + HBLANK_INTERVAL (link_clk_khz = rate/40!) */
+    uint32_t tu = 0u, tu_frac = 0u, init_th = 0u, hblank_int = 0u;
+    o1dp_calc_video_params(t->pclk_khz, t->hblank, st->trained_rate, st->trained_lanes, t->bpc,
+                           &tu, &tu_frac, &init_th, &hblank_int);
+    uint32_t vcfg5 = (tu & 0x7Fu) |
+                     ((init_th & 0x7Fu) << 7) |
+                     ((tu_frac & 0x0Fu) << 16) |
+                     (((init_th >> 7) & 0x03u) << 21);
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_CONFIG5, vcfg5);
 
     uint32_t hstart = t->hblank - t->hfp;
     uint32_t vstart = t->vblank - t->vfp;
-    uint32_t misc0  = ((t->bpc >= 10u) ? (2u << 5) : (1u << 5)) | 0x01u; /* Sync clock | RGB | 8/10 bpc */
+    /* ASYNCHRONOUS_MODE (bit 0 = 0, no MVID needed per dp_hw_ctrl_ops.c:389) | RGB | 8/10 bpc */
+    uint32_t misc0  = ((t->bpc >= 10u) ? (2u << 5) : (1u << 5));
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_MSA1, (vstart << 16) | hstart);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_MSA2, misc0 << 24);
     (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_VIDEO_MSA3, 0u);
-    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_HBLANK_INTERVAL, (t->hblank * 2u) & 0xFFFFu);
+    (void)o1dp_wr32(ops, O1DP_BLK_DPTX, O1DP_DPTX_HBLANK_INTERVAL, hblank_int & 0xFFFFu);
     return O1DP_OK;
 }
 
@@ -1057,9 +1545,12 @@ static inline O1DpStatus o1dp_hss1_set_pixel_clock(const O1DpOps *ops, O1DpState
     uint32_t pll_hz = 0u, div = 1u;
     o1dp_calc_ipi_clock(pclk_khz, &pll_hz, &div);
 
-    /* 1. Gate off IPI before changing PLL rate (dp_hw_hss1_ipi_clock_gate_off) */
+    /* 1. Gate off IPI & disable DP_PLL vote BEFORE changing PLL rate!
+     *    Verified from xr-clk-pll.c (pll_disable): XSP1 returns 0x1009 if SET_RATE is called while PLL is enabled. */
     (void)o1dp_wr32(ops, O1DP_BLK_HSS1_CRG, O1DP_HSS1_CLKGT0_W1C, O1DP_HSS1_DP_IPI_CLK_MASK);
     (void)o1dp_wr32(ops, O1DP_BLK_HSS1_CRG, O1DP_HSS1_CLKDIV5, 0x10000000u);
+    (void)o1dp_wr32(ops, O1DP_BLK_HSS1_CRG, O1DP_HSS1_DP_PLL_VOTE_EN, 0x00010000u);
+    ops->delay_us(ops->ctx, 10u);
 
     /* 2. Program DP_PLL rate via xsp1 FF-A (0xC3002802 d0=1, d1=1, d2=2, d3=pll_hz) */
     if (ops->ffa_set_dp_pll) {
@@ -1168,6 +1659,8 @@ static inline O1DpStatus o1dp_sctrl_vg_enable(
 }
 
 static inline void o1dp_sctrl_vg_disable(const O1DpOps *ops) {
+    uint32_t vg = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_VG_CTRL);
+    (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_VG_CTRL, vg & ~1u);
     (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_VG_CLK_DIS, 0x00000002u);
     uint32_t isrc = o1dp_rd32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_IPI_SRC);
     (void)o1dp_wr32(ops, O1DP_BLK_DP_SCTRL, O1DP_SCTRL_IPI_SRC, isrc & ~0x02u);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-test, cross-compile (WSL Ubuntu-24.04 clang), verify 0 SIMD & imports, and sign o1disp.sys."""
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -9,9 +10,10 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = Path(__file__).resolve().parent
-OUT = Path(r"D:\violin_woa\out\drivers\o1disp")
-SIGNER_DIR = Path(r"D:\violin_woa\refs\O1-WoA-Drivers\tools")
-THUMBPRINT = "40C8C02BFD7285679C579B4AB86F7A56B72095D3"
+REPO_ROOT = HERE.parent.parent
+OUT = HERE / "out" / "o1disp"
+SIGNER_DIR = REPO_ROOT / "tools"
+THUMBPRINT = os.environ.get("O1_CERT_THUMBPRINT", "<YOUR_TESTSIGN_CERT_THUMBPRINT>")
 
 OUT.mkdir(parents=True, exist_ok=True)
 

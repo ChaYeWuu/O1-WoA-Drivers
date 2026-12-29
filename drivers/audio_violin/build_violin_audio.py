@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build, host-test, verify (0-SIMD opcode decode, PE .reloc, CheckSum, imports), and sign violin o1audio.sys + o1audioctl.exe."""
+import os
 import shutil
 import struct
 import subprocess
@@ -9,11 +10,11 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = Path(__file__).resolve().parent
-WORK_ROOT = HERE.parent.parent.parent
-BUILD_DIR = WORK_ROOT / "work" / "drivers" / "_scratch" / "violin_audio_build"
-OUT_PKG = WORK_ROOT / "out" / "drivers" / "o1audio"
-TOOLS_DIR = WORK_ROOT / "work" / "pr_O1-WoA-Drivers" / "tools"
-THUMBPRINT = "40C8C02BFD7285679C579B4AB86F7A56B72095D3"
+REPO_ROOT = HERE.parent.parent
+BUILD_DIR = HERE / "build"
+OUT_PKG = HERE / "out" / "o1audio"
+TOOLS_DIR = REPO_ROOT / "tools"
+THUMBPRINT = os.environ.get("O1_CERT_THUMBPRINT", "<YOUR_TESTSIGN_CERT_THUMBPRINT>")
 
 NTOS_DEF = """LIBRARY ntoskrnl.exe
 EXPORTS

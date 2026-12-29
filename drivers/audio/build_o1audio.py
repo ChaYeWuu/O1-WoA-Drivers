@@ -8,6 +8,7 @@ Build, Host-Unit-Test (native Windows x64 via DevEco LLVM), Verify (ARM64 PE + .
 """
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -16,32 +17,31 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-ROOT = SCRIPT_DIR.parent
-STAGING = ROOT.parent
-TOOLS_DIR = STAGING / "p3_tools"
+REPO_ROOT = SCRIPT_DIR.parent.parent
+TOOLS_DIR = REPO_ROOT / "tools"
 if not (TOOLS_DIR / "o1_cat_signer.py").exists():
-    TOOLS_DIR = STAGING.parent / "scripts"
+    TOOLS_DIR = SCRIPT_DIR.parent / "p3_tools"
 sys.path.insert(0, str(TOOLS_DIR))
 import o1_cat_signer as signer
 
-SRC_DIR = ROOT / "src"
+SRC_DIR = SCRIPT_DIR if (SCRIPT_DIR / "o1audio.c").exists() else (SCRIPT_DIR.parent / "src")
 SRC_C = SRC_DIR / "o1audio.c"
 SRC_CTL_C = SRC_DIR / "o1audioctl.c"
 SRC_INF = SRC_DIR / "o1audio.inf"
-BUILD_DIR = ROOT / "build"
-OUT_DIR = ROOT / "out"
+BUILD_DIR = SCRIPT_DIR / "build"
+OUT_DIR = SCRIPT_DIR / "out"
 BUILD_DIR.mkdir(parents=True, exist_ok=True)
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-LLVM_BIN = Path(r"C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\native\llvm\bin")
+LLVM_BIN = Path(os.environ.get("O1_LLVM_BIN", r"C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\native\llvm\bin"))
 CLANG = LLVM_BIN / "clang.exe"
 LLD_LINK = LLVM_BIN / "lld-link.exe"
 LLVM_READOBJ = LLVM_BIN / "llvm-readobj.exe"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump.exe"
 
-REF_NTOS_EXE = Path(r"F:\WOA\jinghu_woa\v2_reboot\out\build\stock_p1\ntoskrnl.exe")
-REF_PORTCLS_SYS = Path(r"F:\WOA\jinghu_woa\v2_reboot\out\audio_refs\win_sys\portcls.sys")
-CACHED_NTOS_EXPORTS = TOOLS_DIR / "ntoskrnl_26200_exports.txt"
+REF_NTOS_EXE = Path(os.environ.get("O1_REF_NTOSKRNL", str(TOOLS_DIR / "ntoskrnl.exe")))
+REF_PORTCLS_SYS = Path(os.environ.get("O1_REF_PORTCLS", str(TOOLS_DIR / "portcls.sys")))
+CACHED_NTOS_EXPORTS = Path(os.environ.get("O1_NTOS_EXPORTS", str(TOOLS_DIR / "ntoskrnl_26200_exports.txt")))
 
 NTOS_DEF = """LIBRARY ntoskrnl.exe
 EXPORTS
@@ -183,6 +183,7 @@ typedef struct {
     uint32_t mmio_bad_hits;
     uint32_t mmio_ok_hits;
     uint32_t forbidden_i2c_hits;
+    int      gpio_val[256];
     uint32_t log_cnt;
     I2cLogEntry log[512];
 } MockAudioHw;
@@ -192,12 +193,19 @@ static MockAudioHw g_hw;
 static void mock_hw_reset(void) {
     volatile uint8_t *p = (volatile uint8_t *)&g_hw;
     for (size_t i = 0; i < sizeof(g_hw); ++i) p[i] = 0u;
+    for (uint32_t i = 0; i < 256u; ++i) g_hw.gpio_val[i] = -1;
     g_hw.codec_devid = CS47L92_DEVID_EXPECTED;
     g_hw.codec_revid = 0x0003u;
     g_hw.hl_regs[HL5281_REG_DEV_ID]    = 0x09u;
     g_hw.hl_regs[HL5281_REG_SW_ENABLE] = HL5281_EN_USB_DEFAULT;
     g_hw.hl_regs[HL5281_REG_SW_SELECT] = HL5281_SEL_USB_DEFAULT;
     g_hw.hl_regs[HL5281_REG_SW_STATUS1]= 0x05u;
+}
+
+static int mock_gpio_set(void *c, uint32_t gpio, int high) {
+    MockAudioHw *h = (MockAudioHw *)c;
+    if (gpio < 256u) h->gpio_val[gpio] = high ? 1 : 0;
+    return 0;
 }
 
 static uint32_t mock_mmio_rd32(void *c, O1AudMmioBlock blk, uint32_t off) {
@@ -392,7 +400,7 @@ static void make_mock_ops(O1AudOps *ops) {
     ops->i2c_wr32_be= mock_i2c_wr32_be;
     ops->i2c_rd_blk = mock_i2c_rd_blk;
     ops->i2c_wr_blk = mock_i2c_wr_blk;
-    ops->gpio_set   = NULL;
+    ops->gpio_set   = mock_gpio_set;
     ops->delay_us   = mock_delay_us;
 }
 
@@ -867,6 +875,44 @@ static void test_halo_dsp_real_fw_and_fail_closed(void) {
     printf("[PASS] Real stock CS35L43/CS35L45 Halo DSP WMFW/BIN boot + 8-speaker path + fail-closed tweeter lock + PnP detach verified!\n");
 }
 
+static void test_dijun_topology_and_guardrails(void) {
+    /* Verify dijun MLDO8 SPMI regs, PRJ-060 < 0x800 IOM offsets, 2x CS35L43 (B@0x40 slot1, T@0x42 slot0),
+     * I2C0 0x43 haptic rejection, and PAD_GPIO_099 RCV speaker/earpiece switch! */
+    CHECK(O1AUD_PMIC_MLDO8_PWR_REG == 0x0A1Cu && O1AUD_PMIC_MLDO8_SW_VSET == 0x0A1Fu, "dijun MLDO8 regs 0x0A1C..0x0A1F");
+    CHECK(O1AUD_PERI_IOM_GPIO099 < 0x800u && O1AUD_PERI_IOM_GPIO109 < 0x800u && O1AUD_PERI_IOM_GPIO189 < 0x800u,
+          "dijun PERI_IOM offsets strictly < 0x800 (PRJ-060 safe)");
+    CHECK(o1aud_i2c_target_is_allowed(O1AUDIO_TARGET_ID_DIJUN, 0u, 0x40u) == 1, "dijun B@0x40 allowed");
+    CHECK(o1aud_i2c_target_is_allowed(O1AUDIO_TARGET_ID_DIJUN, 0u, 0x42u) == 1, "dijun T@0x42 allowed");
+    CHECK(o1aud_i2c_target_is_allowed(O1AUDIO_TARGET_ID_DIJUN, 0u, 0x43u) == 0, "dijun I2C0 0x43 haptic BLOCKED");
+    CHECK(o1aud_i2c_target_is_allowed(O1AUDIO_TARGET_ID_DIJUN, 1u, 0x42u) == 0, "dijun I2C1 BLOCKED");
+
+    mock_hw_reset();
+    O1AudState st;
+    O1AudOps ops;
+    make_mock_ops(&ops);
+    o1aud_state_init(&st, O1AUDIO_TARGET_ID_DIJUN);
+    CHECK(st.pa_count == 2u && st.pa[0].addr7 == 0x40u && st.pa[0].tdm_slot == 1u &&
+          st.pa[1].addr7 == 0x42u && st.pa[1].tdm_slot == 0u, "dijun B(0x40,slot1) + T(0x42,slot0)");
+
+    g_hw.pa_devid[0][0x40] = CS35L43_DEVID_EXPECTED;
+    g_hw.pa_devid[0][0x42] = CS35L43_DEVID_EXPECTED;
+    CHECK(o1aud_smartpa_init_one(&ops, &st, 0u) == O1AUD_OK, "dijun B init ok");
+    CHECK(o1aud_smartpa_init_one(&ops, &st, 1u) == O1AUD_OK, "dijun T init ok");
+    CHECK(st.pa_present_mask == 0x03u, "dijun both PAs present");
+
+    /* Speaker mode drives PAD_GPIO_099 HIGH; Earpiece mode drives PAD_GPIO_099 LOW & mutes B! */
+    CHECK(o1aud_smartpa_set_volume(&ops, &st, -144, 6u, 0, 0) == O1AUD_OK, "dijun speaker unmute ok");
+    CHECK(st.pa[0].amp_enabled == 1u && st.pa[1].amp_enabled == 1u, "dijun B+T both active in speaker mode");
+    CHECK(g_hw.gpio_val[O1AUD_GPIO_DIJUN_RCV_SW] == 1, "dijun PAD_GPIO_099 HIGH in speaker mode");
+
+    o1aud_smartpa_mute_all_and_powerdown(&ops, &st);
+    CHECK(o1aud_smartpa_set_volume(&ops, &st, -144, 6u, 0, 1) == O1AUD_OK, "dijun earpiece unmute ok");
+    CHECK(st.pa[0].amp_enabled == 0u && st.pa[1].amp_enabled == 1u, "dijun earpiece mutes B, enables T only");
+    CHECK(g_hw.gpio_val[O1AUD_GPIO_DIJUN_RCV_SW] == 0, "dijun PAD_GPIO_099 LOW in earpiece mode");
+    o1aud_smartpa_mute_all_and_powerdown(&ops, &st);
+    printf("[PASS] dijun 2x CS35L43 topology, MLDO8, PAD_GPIO_099 RCV switch & 0x43 haptic firewall verified!\n");
+}
+
 void mainCRTStartup(void) {
     test_prj060_and_i2c_allowlist();
     test_smartpa_antiburn_guardrails();
@@ -874,6 +920,7 @@ void mainCRTStartup(void) {
     test_pcm_ring_sanitizer_and_sine();
     test_adsp_mbx_and_vol_encoding();
     test_halo_dsp_real_fw_and_fail_closed();
+    test_dijun_topology_and_guardrails();
     if (g_failures != 0) {
         printf("[FAIL] Total failures: %d\n", g_failures);
         ExitProcess(1);

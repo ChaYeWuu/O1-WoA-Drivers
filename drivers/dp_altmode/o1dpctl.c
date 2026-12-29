@@ -144,33 +144,52 @@ static void print_status(const O1DP_STATUS_INFO *s) {
     }
 }
 
+void o1dpctl_entry(void);
+static const uint32_t kIdataAlignPad[4] __attribute__((used, section(".idata$1"), aligned(16))) = { 0u, 0u, 0u, 0u };
+static void (*const kRelocAnchor)(void) __attribute__((used)) = o1dpctl_entry;
+
 void o1dpctl_entry(void) {
     g_hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     WCHAR *cmd = GetCommandLineW();
-    int doAuto   = wcmd_has(cmd, "--auto");
+    if (wcmd_has(cmd, "--help") || wcmd_has(cmd, "-h")) {
+        out_str("Usage: o1dpctl.exe [--probe | --status | --auto | --force0 | --force1 | --s1..--s9 | --4k | --2lane | --pat0..3 | --stop]\r\n");
+        ExitProcess(0);
+    }
+    int doAuto   = wcmd_has(cmd, "--auto") || wcmd_has(cmd, "--colorbar");
     int doForce0 = wcmd_has(cmd, "--force0");
     int doForce1 = wcmd_has(cmd, "--force1");
     int doStop   = wcmd_has(cmd, "--stop");
     int doStatus = wcmd_has(cmd, "--status");
     int do4k     = wcmd_has(cmd, "--4k");
     int doLog    = wcmd_has(cmd, "--log");
+    uint32_t maxStage = 0u;
+    if (wcmd_has(cmd, "--s1")) maxStage = 1u;
+    else if (wcmd_has(cmd, "--s2")) maxStage = 2u;
+    else if (wcmd_has(cmd, "--s4")) maxStage = 4u;
+    else if (wcmd_has(cmd, "--s5")) maxStage = 5u;
+    else if (wcmd_has(cmd, "--s6")) maxStage = 6u;
+    else if (wcmd_has(cmd, "--s7")) maxStage = 7u;
+    else if (wcmd_has(cmd, "--s8")) maxStage = 8u;
+    else if (wcmd_has(cmd, "--s9")) maxStage = 9u;
     int patIdx   = -1;
     if (wcmd_has(cmd, "--pat0")) patIdx = 0;
     else if (wcmd_has(cmd, "--pat1")) patIdx = 1;
     else if (wcmd_has(cmd, "--pat2")) patIdx = 2;
     else if (wcmd_has(cmd, "--pat3")) patIdx = 3;
 
-    if (doLog || doAuto) {
-        g_hLog = CreateFileW(L"C:\\Windows\\O1Drivers\\o1dpctl.log",
+    if (doLog || doAuto || doForce0 || doForce1 || doStatus) {
+        static const WCHAR kLogPath[] __attribute__((aligned(4))) = L"C:\\Windows\\O1Drivers\\o1dpctl.log";
+        g_hLog = CreateFileW(kLogPath,
                              GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, NULL);
     }
 
-    out_str("=== o1dpctl v1.0 (Xiaomi Pad 7 Ultra / XRING O1 DisplayPort Alt-Mode) ===\r\n");
+    out_str("=== o1dpctl v1.2 (XRING O1 DisplayPort Alt-Mode + StepDiag) ===  \r\n");
 
+    static const WCHAR kDevPath[10] __attribute__((aligned(4))) = L"\\\\.\\O1Dp";
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int i = 0; i < 40; ++i) {
-        h = CreateFileW(L"\\\\.\\O1Dp", GENERIC_READ | GENERIC_WRITE,
+        h = CreateFileW(kDevPath, GENERIC_READ | GENERIC_WRITE,
                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
@@ -206,11 +225,12 @@ void o1dpctl_entry(void) {
         req.force_orient = doForce1 ? 1u : 0u;
         req.force_lanes  = wcmd_has(cmd, "--2lane") ? 2u : 4u;
         req.prefer_4lane = 1u;
+        req.max_stage    = maxStage;
         DWORD ioctl = doAuto ? IOCTL_O1DP_AUTO_START : IOCTL_O1DP_FORCE_START;
         BOOL ok = DeviceIoControl(h, ioctl, &req, sizeof(req), &st, sizeof(st), &br, NULL);
         if (ok) {
             print_status(&st);
-            rc = (st.active != 0u) ? 0 : 2;
+            rc = (st.active != 0u || maxStage != 0u) ? 0 : 2;
         } else {
             out_str("FAIL: IOCTL err="); out_i64(GetLastError()); out_str("\r\n");
             rc = 3;

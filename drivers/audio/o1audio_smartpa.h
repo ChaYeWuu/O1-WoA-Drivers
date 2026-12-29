@@ -78,7 +78,7 @@ extern "C" {
 #define O1AUD_PA_ADSP_PCM_DMA           0x60000000ULL /* Inside XR_BL2_MEM_BASE_LOW..+XR_CMA_MEM_SIZE (0x5F800000..0x66400000), untouched by Windows & o1wifi */
 #define O1AUD_ADSP_PCM_DMA_SIZE         0x00010000u   /* 64 KB (32B smem_head + 8x3840B periods + spare) */
 
-/* PMIC MLDO7 (1.8V VA for jinghu SmartPAs + CS47L92; XR_REGL_UNSEC via SPMI CH1) */
+/* PMIC MLDO7 (1.8V VA for jinghu) & MLDO8 (1.8V VA for dijun; XR_REGL_UNSEC via SPMI CH1) */
 #define O1AUD_SPMI_SID                  15u
 #define O1AUD_SPMI_CH1_DATA             0x1A0u
 #define O1AUD_SPMI_CH1_ENTRY            0x1B0u
@@ -89,6 +89,11 @@ extern "C" {
 #define O1AUD_PMIC_MLDO7_VR_VSET        0x0A1Au /* RO current vset */
 #define O1AUD_PMIC_MLDO7_SW_VSET        0x0A1Bu /* (1800-1650)/10 = 15 (0x0F) */
 #define O1AUD_PMIC_MLDO7_VSET_1800MV    0x0Fu
+#define O1AUD_PMIC_MLDO8_PWR_REG        0x0A1Cu /* dijun VA-supply (mldo8): write 0x01=EN; bit7=RO enabled */
+#define O1AUD_PMIC_MLDO8_LP_REG         0x0A1Du /* write 0x00=normal mode */
+#define O1AUD_PMIC_MLDO8_VR_VSET        0x0A1Eu /* RO current vset */
+#define O1AUD_PMIC_MLDO8_SW_VSET        0x0A1Fu /* (1800-1650)/10 = 15 (0x0F) */
+#define O1AUD_PMIC_MLDO8_VSET_1800MV    0x0Fu
 
 /* VoteMng LPCTRL Mode1 & LPIS_ACTRL offsets for ASP power-on */
 #define O1AUD_VOTE_M1_EN                0x000u
@@ -113,17 +118,20 @@ extern "C" {
 /* Verified Board GPIOs (from jinghu & dijun live_fdt.dts) */
 #define O1AUD_GPIO_JINGHU_BOOST_EN      66u  /* LPIS GPIO2 (0xE000C100) bit 2 = PAD_GPIO_066 (CS35L45 boost_gpio_high) */
 #define O1AUD_GPIO_CS47L92_RESET        81u  /* GPIO3 (0xEC128000) bit 0  = PAD_GPIO_081 */
-#define O1AUD_GPIO_JINGHU_LEN0          109u /* GPIO3 (0xEC128000) bit 28 = PAD_GPIO_109 (gpio_len_enable) */
+#define O1AUD_GPIO_DIJUN_RCV_SW         99u  /* GPIO3 (0xEC128000) bit 18 = PAD_GPIO_099 (rcv_gpio_high=spk, low=earpiece) */
+#define O1AUD_GPIO_JINGHU_LEN0          109u /* GPIO3 (0xEC128000) bit 28 = PAD_GPIO_109 (gpio_len_enable on jinghu & dijun) */
 #define O1AUD_GPIO_JINGHU_LEN1          110u /* GPIO3 (0xEC128000) bit 29 = PAD_GPIO_110 (gpio_len_enable) */
 #define O1AUD_GPIO_HL5281_UART          111u /* GPIO3 (0xEC128000) bit 30 = PAD_GPIO_111 */
 #define O1AUD_GPIO_JINGHU_LEN2          122u /* GPIO4 (0xEC128080) bit 9  = PAD_GPIO_122 (gpio_len_enable) */
-#define O1AUD_GPIO_DIJUN_PA_B_RST       133u /* GPIO4 (0xEC128080) bit 20 = PAD_GPIO_133 */
+#define O1AUD_GPIO_DIJUN_PA_B_RST       133u /* GPIO4 (0xEC128080) bit 20 = PAD_GPIO_133 (IOM 0x870 SECURE - do NOT write IOM!) */
 #define O1AUD_GPIO_JINGHU_PA_ALL_RST    155u /* GPIO5 (0xEC128100) bit 10 = PAD_GPIO_155 */
-#define O1AUD_GPIO_DIJUN_PA_T_RST       169u /* GPIO5 (0xEC128100) bit 24 = PAD_GPIO_169 */
+#define O1AUD_GPIO_DIJUN_PA_T_RST       169u /* GPIO5 (0xEC128100) bit 24 = PAD_GPIO_169 (IOM 0x83C SECURE - do NOT write IOM!) */
+#define O1AUD_GPIO_DIJUN_LEN1           189u /* GPIO6 (0xEC128180) bit 6  = PAD_GPIO_189 (dijun gpio_len1_init) */
 
 /* Verified Pinmux Offsets (all strictly < 0x800 PRJ-060 safe; from pinctrl-o1.c) */
 #define O1AUD_PERI_IOM_GPIO081          0x010u /* func 0 = GPIO */
 #define O1AUD_PERI_IOM_GPIO155          0x05Cu /* func 0 = GPIO */
+#define O1AUD_PERI_IOM_GPIO099          0x09Cu /* func 0 = GPIO (dijun rcv_gpio_high/low, offset 156 < 0x800) */
 #define O1AUD_PERI_IOM_GPIO109          0x0C4u /* func 0 = GPIO */
 #define O1AUD_PERI_IOM_GPIO110          0x0C8u /* func 0 = GPIO */
 #define O1AUD_PERI_IOM_GPIO116_I2C0     0x0D8u /* func 1 = I2C0_SCL */
@@ -131,6 +139,7 @@ extern "C" {
 #define O1AUD_PERI_IOM_GPIO120_I2C1     0x0E8u /* func 1 = I2C1_SCL */
 #define O1AUD_PERI_IOM_GPIO121_I2C1     0x0ECu /* func 1 = I2C1_SDA */
 #define O1AUD_PERI_IOM_GPIO122          0x0F0u /* func 0 = GPIO */
+#define O1AUD_PERI_IOM_GPIO189          0x150u /* func 0 = GPIO (dijun gpio_len1_init, offset 336 < 0x800) */
 #define O1AUD_LPIS_IOM_I2S7_BASE        0x0BCu /* GPIO_041..044 (+0xBC..+0xC8), func 2 = I2S7 */
 #define O1AUD_LPIS_IOM_I2S8_BASE        0x0CCu /* GPIO_045..048 (+0xCC..+0xD8), func 2 = I2S8 */
 #define O1AUD_LPIS_IOM_GPIO066          0x114u /* PAD_GPIO_066 (offset 276 = 0x114 < 0x800 PRJ-060 safe!), func 0 = GPIO */
@@ -1236,7 +1245,8 @@ static inline void o1aud_cs35l43_config_tdm_48k_4ch(const O1AudOps *ops, const O
 
     /* ASP: 6.144MHz BCLK (0x28), 32-bit RX/TX slot width, DSP_A format (0), 16-bit WL (matches ADSP 16b), SDOUT HiZ=3 */
     uint32_t rx1 = (uint32_t)(pa->tdm_slot & 7u);
-    uint32_t rx2 = (rx1 + 4u) & 7u;
+    /* dijun audio_route_config.xml: T(slot 0) uses ASPRX2=1, B(slot 1) uses ASPRX2=0; jinghu uses (rx1+4)&7 */
+    uint32_t rx2 = (st && st->target_id == O1AUDIO_TARGET_ID_DIJUN) ? (rx1 ^ 1u) : ((rx1 + 4u) & 7u);
     (void)o1aud_pa_wr32(ops, st, b, a, 0x00004804u /* ASP_CONTROL1 */, 0x00000028u);
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L43_REG_ASP_CONTROL2, (32u << 24) | (32u << 16) | (0u << 8));
     (void)o1aud_pa_wr32(ops, st, b, a, CS35L_REG_ASP_CONTROL3, 0x00000003u);
@@ -1553,6 +1563,10 @@ static inline O1AudStatus o1aud_smartpa_set_volume(
     if (st->target_id == O1AUDIO_TARGET_ID_JINGHU && (st->pa_dsp_mask & 0xCCu) != 0u && ops->gpio_set) {
         (void)ops->gpio_set(ops->ctx, O1AUD_GPIO_JINGHU_BOOST_EN, 1);
         if (ops->delay_us) ops->delay_us(ops->ctx, 1000u);
+    }
+    /* dijun Top speaker/earpiece switch (PAD_GPIO_099): HIGH = speaker mode, LOW = earpiece receiver */
+    if (st->target_id == O1AUDIO_TARGET_ID_DIJUN && ops->gpio_set) {
+        (void)ops->gpio_set(ops->ctx, O1AUD_GPIO_DIJUN_RCV_SW, earpiece_only ? 0 : 1);
     }
 
     /* Parallel zero-pop cold power-up across all 8 speakers (4x CS35L43 + verified DSP 4x CS35L45) */

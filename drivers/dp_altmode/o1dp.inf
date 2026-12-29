@@ -1,0 +1,54 @@
+;
+; o1dp.inf - Xiaomi XRING O1 USB-C DisplayPort Alt-Mode Controller Driver
+;
+; Targets:
+;   - jinghu (Xiaomi Pad 7 Ultra, O80, SC6601A + HL5281 + PS5169 + ComboPHY + DPTX)
+;   - dijun  (Xiaomi 15S Pro,     O2S, SC6601A + HL5281 + Direct ComboPHY + DPTX)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1dp.cat
+DriverVer   = 12/29/2026,1.0.0.19
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1dp.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1DpModels,NTarm64
+
+[O1DpModels.NTarm64]
+%O1Dp.DeviceDesc% = O1Dp_Install, ACPI\XRNGD101
+
+[O1Dp_Install.NTarm64]
+CopyFiles = O1Dp.CopyFiles
+
+[O1Dp.CopyFiles]
+o1dp.sys,,,0x100
+
+[O1Dp_Install.NTarm64.Services]
+AddService = o1dp, 0x00000002, O1Dp.Service
+
+[O1Dp.Service]
+DisplayName    = %O1Dp.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1dp.sys
+
+[Strings]
+ProviderName     = "XRING O1 WOA Project"
+MfgName          = "Xiaomi / XRING"
+DiskName         = "XRING O1 USB-C DisplayPort Alt-Mode Driver Disk"
+O1Dp.DeviceDesc  = "XRING O1 USB-C DisplayPort Alt-Mode Controller"
+O1Dp.ServiceDesc = "XRING O1 USB-C DisplayPort Alt-Mode Service"
