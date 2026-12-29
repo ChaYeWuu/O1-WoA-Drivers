@@ -711,10 +711,10 @@ _Static_assert(sizeof(DXGK_BRIGHTNESS_GET_NIT_RANGES_OUT) == 204, "GET_NIT_RANGE
 #define O1_KTZ_BL_MIN           0x010U /* 16 / 2047 (~0.8% dim, keeps boost alive) */
 #define O1_KTZ_BL_MAX           0x7FFU /* 2047 (100% normal LCD brightness) */
 
-#define O1_NITS_MIN_MILLI       5000U   /* 5 nits */
+#define O1_NITS_MIN_MILLI       2000U   /* 2 nits (dark-room comfortable, KTZ exp code ~0x076) */
 #define O1_NITS_MAX_MILLI       700000U /* 700 nits (Pad 7S Pro 12.5" LCD) */
 #define O1_NITS_STEP_MILLI      1000U   /* 1 nit step */
-#define O1_NITS_DEFAULT_MILLI   350000U /* 350 nits default */
+#define O1_NITS_DEFAULT_MILLI   200000U /* 200 nits default */
 
 typedef struct _O1_DISP_MODE {
     uint32_t width;
@@ -791,26 +791,62 @@ static int o1d_guid_eq(const GUID *a, const GUID *b) {
 }
 #endif
 
-/* Map Windows brightness percentage [0..100] -> KTZ8866A 11-bit level [0x010..0x7FF] (never 0x000!) */
-static uint16_t o1d_brightness_pct_to_ktz(uint8_t pct) {
-    if (pct > 100u) pct = 100u;
-    if (pct == 0u) return O1_KTZ_BL_MIN;
-    /* Perceptual gamma ~1.6 curve blended with linear floor */
-    uint32_t p = (uint32_t)pct;
-    uint32_t curved = (p * p * 3u + p * 100u) / 400u; /* 0..100 */
-    uint32_t bl = O1_KTZ_BL_MIN + ((O1_KTZ_BL_MAX - O1_KTZ_BL_MIN) * curved) / 100u;
-    if (bl < O1_KTZ_BL_MIN) bl = O1_KTZ_BL_MIN;
-    if (bl > O1_KTZ_BL_MAX) bl = O1_KTZ_BL_MAX;
+/* Pure-integer log2(x) in Q16 fixed-point (0 SIMD/FP). Valid for x >= 1. */
+static uint32_t o1d_log2_q16(uint32_t x) {
+    static const uint16_t k_log2_lut[65] = {
+            0u,  1466u,  2910u,  4332u,  5732u,  7112u,  8472u,  9813u,
+        11136u, 12440u, 13726u, 14996u, 16248u, 17485u, 18705u, 19911u,
+        21101u, 22277u, 23438u, 24586u, 25720u, 26842u, 27950u, 29046u,
+        30130u, 31202u, 32262u, 33311u, 34349u, 35376u, 36392u, 37398u,
+        38394u, 39380u, 40356u, 41323u, 42280u, 43228u, 44167u, 45097u,
+        46019u, 46932u, 47836u, 48732u, 49620u, 50500u, 51372u, 52236u,
+        53093u, 53942u, 54784u, 55618u, 56445u, 57266u, 58079u, 58885u,
+        59685u, 60478u, 61264u, 62044u, 62817u, 63584u, 64345u, 65099u,
+        65535u /* clamped top guard; true 64/64 handled by bit_len */
+    };
+    if (x <= 1u) return 0u;
+    uint32_t b = 31u - (uint32_t)__builtin_clz(x);
+    uint32_t norm = (b >= 24u) ? ((x >> (b - 24u)) & 0xFFFFFFu)
+                               : ((x << (24u - b)) & 0xFFFFFFu);
+    uint32_t idx  = norm >> 18;
+    uint32_t frac = norm & 0x3FFFFu;
+    uint32_t y0   = k_log2_lut[idx];
+    uint32_t y1   = (idx == 63u) ? 65536u : (uint32_t)k_log2_lut[idx + 1u];
+    uint32_t interp = y0 + (uint32_t)(((uint64_t)(y1 - y0) * (uint64_t)frac) >> 18);
+    return (b << 16) + interp;
+}
+
+/*
+ * KTZ8866A on violin boots with BL_CFG1 (0x02) = 0x93 -> BLED_MAP (bit 3) = 0 (EXPONENTIAL)!
+ * Datasheet transfer function: I_LED(code) / I_MAX = 1.003040572 ^ (code - 2047).
+ * Inverse: code = 2047 - log2(NITS_MAX / millinits) * (ln(2) / ln(1.003040572)).
+ * ln(2) / ln(1.003040572) = 228.312446 -> Q8 = 58448.
+ * Because Windows 11 Brightness V3 already applies perceptual gamma to produce linear
+ * physical millinits, inverting KTZ8866A's exponential curve eliminates the double-gamma
+ * crush (formerly 50% slider was ~5.6 nits!) and makes 0..100% smooth and accurate.
+ */
+#define O1_KTZ_EXP_SCALE_Q8     58448ULL
+
+static uint16_t o1d_millinits_to_ktz(uint32_t millinits) {
+    if (millinits <= O1_NITS_MIN_MILLI) millinits = O1_NITS_MIN_MILLI;
+    if (millinits >= O1_NITS_MAX_MILLI) return O1_KTZ_BL_MAX;
+    uint32_t lmax = o1d_log2_q16(O1_NITS_MAX_MILLI);
+    uint32_t lcur = o1d_log2_q16(millinits);
+    uint32_t diff = (lmax > lcur) ? (lmax - lcur) : 0u;
+    uint32_t delta = (uint32_t)(((uint64_t)diff * O1_KTZ_EXP_SCALE_Q8 + (1ULL << 23)) >> 24);
+    int32_t bl = (int32_t)O1_KTZ_BL_MAX - (int32_t)delta;
+    if (bl < (int32_t)O1_KTZ_BL_MIN) bl = (int32_t)O1_KTZ_BL_MIN;
+    if (bl > (int32_t)O1_KTZ_BL_MAX) bl = (int32_t)O1_KTZ_BL_MAX;
     return (uint16_t)bl;
 }
 
-/* Map Brightness v3 millinits [5000..700000] -> KTZ8866A 11-bit level [0x010..0x7FF] */
-static uint16_t o1d_millinits_to_ktz(uint32_t millinits) {
-    if (millinits <= O1_NITS_MIN_MILLI) return O1_KTZ_BL_MIN;
-    if (millinits >= O1_NITS_MAX_MILLI) return O1_KTZ_BL_MAX;
-    uint64_t num = (uint64_t)(millinits - O1_NITS_MIN_MILLI) * (uint64_t)(O1_KTZ_BL_MAX - O1_KTZ_BL_MIN);
-    uint64_t den = (uint64_t)(O1_NITS_MAX_MILLI - O1_NITS_MIN_MILLI);
-    uint32_t bl = O1_KTZ_BL_MIN + (uint32_t)(num / den);
+/* Map Windows brightness percentage [0..100] -> KTZ8866A 11-bit exponential code.
+ * Since KTZ8866A BLED_MAP=0 is already exponential, linear code mapping IS perceptually linear! */
+static uint16_t o1d_brightness_pct_to_ktz(uint8_t pct) {
+    if (pct > 100u) pct = 100u;
+    uint16_t bl_min = o1d_millinits_to_ktz(O1_NITS_MIN_MILLI);
+    if (pct == 0u) return bl_min;
+    uint32_t bl = (uint32_t)bl_min + (((uint32_t)(O1_KTZ_BL_MAX - bl_min) * (uint32_t)pct + 50u) / 100u);
     if (bl < O1_KTZ_BL_MIN) bl = O1_KTZ_BL_MIN;
     if (bl > O1_KTZ_BL_MAX) bl = O1_KTZ_BL_MAX;
     return (uint16_t)bl;
@@ -828,12 +864,19 @@ static uint16_t o1d_ktz_decode_11bit(uint8_t lsb_04, uint8_t msb_05) {
     return (uint16_t)(((uint16_t)msb_05 << 3) | (uint16_t)(lsb_04 & 0x07u));
 }
 
+/* Exact monotonic inverse of o1d_millinits_to_ktz() via 20-step binary search */
 static uint32_t o1d_ktz_to_millinits(uint16_t bl) {
-    if (bl <= O1_KTZ_BL_MIN) return O1_NITS_MIN_MILLI;
+    uint16_t bl_min = o1d_millinits_to_ktz(O1_NITS_MIN_MILLI);
+    if (bl <= bl_min) return O1_NITS_MIN_MILLI;
     if (bl >= O1_KTZ_BL_MAX) return O1_NITS_MAX_MILLI;
-    uint64_t num = (uint64_t)(bl - O1_KTZ_BL_MIN) * (uint64_t)(O1_NITS_MAX_MILLI - O1_NITS_MIN_MILLI);
-    uint64_t den = (uint64_t)(O1_KTZ_BL_MAX - O1_KTZ_BL_MIN);
-    return O1_NITS_MIN_MILLI + (uint32_t)(num / den);
+    uint32_t lo = O1_NITS_MIN_MILLI;
+    uint32_t hi = O1_NITS_MAX_MILLI;
+    for (int i = 0; i < 20; ++i) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (o1d_millinits_to_ktz(mid) < bl) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
 }
 
 static void o1d_pack_edid_dtd(
@@ -1633,7 +1676,7 @@ static NTSTATUS o1d_AddDevice(PVOID PhysicalDeviceObject, PVOID *MiniportDeviceC
     a->ActivePixelFormat = D3DDDIFMT_A8R8G8B8;
     KeInitializeEvent(a->BlMutex, 1 /* SynchronizationEvent */, 1 /* Signaled */);
     o1d_build_edid_256(a->Edid);
-    o1d_log_str(a, "=== o1disp v1.0.0.10 violin (Pad 7S Pro LCD Video 120Hz/60Hz + Dual KTZ8866A) ===\r\n");
+    o1d_log_str(a, "=== o1disp v1.0.0.11 violin (Pad 7S Pro LCD Video 120Hz/60Hz + Dual KTZ8866A ExpCal) ===\r\n");
     o1d_log_flush(a);
     *MiniportDeviceContext = a;
     return STATUS_SUCCESS;

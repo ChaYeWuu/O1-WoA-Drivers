@@ -460,7 +460,12 @@ def run_host_tests() -> None:
 
 
 def build_target(target: str, ntos_lib: Path, hid_lib: Path, ntos_exps: set[str], skip_sign: bool) -> None:
-    macro = "-DO1BTN_TARGET_JINGHU=1" if target == "jinghu" else "-DO1BTN_TARGET_DIJUN=1"
+    if target == "jinghu":
+        macro = "-DO1BTN_TARGET_JINGHU=1"
+    elif target == "dijun":
+        macro = "-DO1BTN_TARGET_DIJUN=1"
+    else:
+        macro = "-DO1BTN_TARGET_VIOLIN=1"
     obj = BUILD_DIR / f"o1btn_{target}.obj"
     raw_sys = BUILD_DIR / f"o1btn_{target}_unsigned.sys"
     pkg_dir = OUT_DIR / target / "o1btn"
@@ -488,9 +493,12 @@ def build_target(target: str, ntos_lib: Path, hid_lib: Path, ntos_exps: set[str]
     if target == "jinghu":
         inf_txt = inf_txt.replace("XRING O1 Physical Buttons (Volume +/- & Power)",
                                   "Xiaomi Pad 7 Ultra Physical Buttons (Volume +/- & Power)")
-    else:
+    elif target == "dijun":
         inf_txt = inf_txt.replace("XRING O1 Physical Buttons (Volume +/- & Power)",
                                   "Xiaomi 15S Pro Physical Buttons (Volume +/- & Power)")
+    else:
+        inf_txt = inf_txt.replace("XRING O1 Physical Buttons (Volume +/- & Power)",
+                                  "Xiaomi Pad 7S Pro Physical Buttons (Volume +/- & Power)")
     out_inf.write_bytes(inf_txt.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
 
     if not skip_sign:
@@ -573,6 +581,7 @@ def main() -> None:
 
     build_target("jinghu", ntos_lib, hid_lib, ntos_exps, args.skip_sign)
     build_target("dijun", ntos_lib, hid_lib, ntos_exps, args.skip_sign)
+    build_target("violin", ntos_lib, hid_lib, ntos_exps, args.skip_sign)
     build_ctl()
 
 

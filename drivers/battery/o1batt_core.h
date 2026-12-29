@@ -31,6 +31,8 @@ extern "C" {
 #define O1_I2C6_PA                  0xEC106000ULL
 #define O1_I2C9_PA                  0xEC109000ULL
 #define O1_I2C20_PA                 0xEC10E000ULL
+#define O1_GPIO3_PA                 0xEC128000ULL
+#define O1_GPIO4_PA                 0xEC128080ULL
 #define O1_GPIO6_PA                 0xEC128180ULL
 #define O1_GPIO7_PA                 0xEC128200ULL
 #define O1_SPMI_PA                  0xE0001000ULL
@@ -61,16 +63,22 @@ extern "C" {
 #define O1_PERIR_IOC_I2C6_SDA       44U      /* 0x02C, val  = 0x10 */
 #define O1_PERI_IOM_I2C9_SCL        0x190U   /* GPIO_205, func = 1 */
 #define O1_PERI_IOM_I2C9_SDA        0x194U   /* GPIO_206, func = 1 */
+#define O1_PERI_IOM_GPIO107         0x0BCU   /* PAD_GPIO_107 (SC8585 Master NLPM), func = 0 */
+#define O1_PERI_IOM_GPIO119         0x0E4U   /* PAD_GPIO_119 (SC8585 Slave NLPM),  func = 0 */
 
 /* DW APB GPIO register offsets (within 0x80 window) */
 #define O1_GPIO_DDR                 0x04U
 #define O1_GPIO_DR0                 0x08U    /* bits 0..15, upper 16b = write mask */
 #define O1_GPIO_DR1                 0x0CU    /* bits 16..31, upper 16b = write mask */
+#define O1_GPIO_EXT                 0x50U    /* live external pin levels */
+#define O1_GPIO_VER                 0x6CU
 
-/* OTG 5V Boost GPIO bit assignments (verified from live_fdt.dts & O1AcpiDxe.c) */
-#define O1_GPIO6_BIT_OTG_BOOST_EN   27U      /* PAD_GPIO_210 (DR1 sub 11) - both boards */
-#define O1_GPIO6_BIT_VBUSP          29U      /* PAD_GPIO_212 (DR1 sub 13) - both boards */
-#define O1_GPIO7_BIT_OTG_EN_JINGHU  14U      /* PAD_GPIO_229 (DR0 sub 14) - jinghu ONLY! */
+/* OTG 5V Boost & SC8585 NLPM GPIO bit assignments (verified from live_fdt.dts & O1AcpiDxe.c) */
+#define O1_GPIO3_BIT_SC8585_NLPM    26U      /* PAD_GPIO_107 (dw_gpio3 DR1 sub 10) - violin SC8585 Master NLPM */
+#define O1_GPIO4_BIT_SC8585_SL_NLPM 6U       /* PAD_GPIO_119 (dw_gpio4 DR0 sub 6)  - violin SC8585 Slave NLPM  */
+#define O1_GPIO6_BIT_OTG_BOOST_EN   27U      /* PAD_GPIO_210 (DR1 sub 11) - all boards */
+#define O1_GPIO6_BIT_VBUSP          29U      /* PAD_GPIO_212 (DR1 sub 13) - all boards */
+#define O1_GPIO7_BIT_OTG_EN_JINGHU  14U      /* PAD_GPIO_229 (DR0 sub 14) - jinghu & violin */
 #define O1_GPIO7_BIT_OTG_EN_DIJUN   15U      /* PAD_GPIO_230 (DR0 sub 15) - dijun ONLY!  */
 
 /* SPMI Ch1 registers (verified from o1wifi.c; always guarded by \BaseNamedObjects\O1SpmiFfaSync) */
@@ -95,7 +103,8 @@ static inline int o1batt_spmi_addr_allowed(uint16_t addr) {
 #define O1BATT_SAFE_ICL_MIN_MA          100U
 #define O1BATT_MAX_SAFE_ICL_MA          3000U  /* Hard ceiling: SC6601A DT iindpm max = 3000 mA */
 #define O1BATT_MAX_SAFE_ICHG_MA         3000U  /* Hard ceiling: conservative buck ICHG cap */
-#define O1BATT_MAX_SAFE_PDO_MV          5500U  /* Hard ceiling: NEVER request >5V PDO (6V OVP fence!) */
+#define O1BATT_MAX_SAFE_PDO_MV          5500U  /* Default ceiling when 14V OVP interlock NOT verified */
+#define O1BATT_MAX_SAFE_PDO_9V_MV       9500U  /* Hard 9V Buck ceiling ONLY when BOTH SC6601A & SC8585 14V OVP verified! */
 #define O1BATT_MAX_SAFE_OTG_MA_JINGHU   1000U  /* jinghu DT source-pdo = 5V/1.0A (0x19064) */
 #define O1BATT_MAX_SAFE_OTG_MA_DIJUN    1200U  /* dijun  DT source-pdo = 5V/1.2A (0x19078) */
 #define O1BATT_OTG_VBUS_GUARD_MV        1500U  /* Never enable OTG boost if VBUS >= 1500 mV */
@@ -594,9 +603,13 @@ static inline uint32_t o1batt_mah_to_mwh(uint32_t mah, uint32_t series_cells, ui
 
 #define SC6601A_ADDR                0x61U
 #define SC6601A_REG_DEV_ID          0x00U  /* (val & 0xF0) == 0x60 */
+#define SC6601A_REG_VAC_VBUS_OVP    0x04U  /* [7:4]=VAC_OVP(4=14V), [2:0]=VBUS_OVP(3=14V) -> 0x43 */
+#define SC6601A_OVP_14V_VAL         0x43U  /* Binary-verified from subpmic_chg_hw_init @ 0x1c24/0x1c64 */
 #define SC6601A_REG_WD_CTRL         0x07U  /* [3]=WD_RST, [2:0]=WD_TIMER */
+#define SC6601A_REG_HK_CTRL2        0x08U  /* [5]=VAC_PD (0=adapter in, 1=unplug/otg off) */
 #define SC6601A_REG_HK_INT_STAT     0x09U  /* [0]=VAC_PRESENT, [1]=VBUS_PRESENT */
-#define SC6601A_REG_ADC_CTRL        0x0FU  /* [7]=ADC_EN, [5]=ADC_RATE */
+#define SC6601A_REG_ADC_CTRL        0x0FU  /* [7]=ADC_EN, [5]=ADC_FREEZE */
+#define SC6601A_REG_ADC_FN_DIS      0x10U  /* 0x02 standard init (subpmic_chg_hw_init) */
 #define SC6601A_REG_IBUS_ADC        0x11U  /* BE16, 2.50 mA/LSB */
 #define SC6601A_REG_VBUS_ADC        0x13U  /* BE16, 3.75 mV/LSB */
 #define SC6601A_REG_VAC_ADC         0x15U  /* BE16, 5.00 mV/LSB */
@@ -605,24 +618,51 @@ static inline uint32_t o1batt_mah_to_mwh(uint32_t mah, uint32_t series_cells, ui
 #define SC6601A_REG_TDIE_ADC        0x23U  /* BE16, (440 - raw) / 2 degC */
 #define SC6601A_REG_VBAT_TERM       0x31U  /* FORBIDDEN TO WRITE: VBAT regulation */
 #define SC6601A_REG_ICHG            0x32U  /* [6:0]: 50 mA/LSB (0..3600 mA), clamped <=3000 */
+#define SC6601A_REG_VINDPM          0x33U  /* [4]=VINDPM_DIS(0), [3:0]=LUT idx (6=4600mV, 10=8200mV) */
 #define SC6601A_REG_IINDPM          0x34U  /* [5:0]: 100 + code*50 mA (100..3250 mA), clamped <=3000 */
+#define SC6601A_REG_ICO_CTRL        0x35U  /* [6]=ICO_EN (0=disabled for deterministic IINDPM) */
 #define SC6601A_REG_OTG_CFG         0x39U  /* [7:3]=BOOST_V, [2:0]=BOOST_I */
 #define SC6601A_REG_SHIP_MODE       0x3BU  /* FORBIDDEN TO WRITE: BATFET/Ship Mode! */
 #define SC6601A_REG_CHG_CTRL        0x3CU  /* [7]=EN_HIZ(FORBIDDEN!), [6]=IINDPM_DIS, [1]=OTG_EN, [0]=CHG_EN */
 #define SC6601A_REG_CHG_INT_STAT0   0x41U  /* [0]=VBUS_GOOD */
-#define SC6601A_REG_CHG_INT_STAT1   0x42U  /* [7:5]=CHG_STAT (0..5) */
+#define SC6601A_REG_CHG_INT_STAT1   0x42U  /* [7:5]=CHG_STAT (0..5), [4]=OTG_GOOD */
+#define SC6601A_REG_CHG_FAULT       0x52U  /* LE16: Buck FAULT (0x52..0x53) */
 #define SC6601A_REG_TEST_MODE       0xFCU  /* FORBIDDEN TO WRITE: factory test mode! */
+
+/* SC8585 Charge Pumps (@ I2C20:0x6E Master, I2C9:0x6F Slave) — STRICT CHG_EN=0 ALWAYS! */
+#define SC8585_MASTER_ADDR          0x6EU
+#define SC8585_SLAVE_ADDR           0x6FU
+#define SC8585_REG_USB_OVP          0x03U  /* [7]=0(20ms deglitch), [3:0]=(mv-11000)/1000 -> 0x03=14V */
+#define SC8585_REG_WPC_OVP          0x04U  /* [3:0]=(mv-11000)/1000 -> 0x0A=21V */
+#define SC8585_REG_BUS_OUT_OVP      0x05U  /* 2:1 mode: [5:2]=BUS_OVP(11=12V), [1:0]=OUT_OVP(1=5V) -> 0x2D */
+#define SC8585_REG_CTRL1            0x0BU  /* [7]=CHG_EN(FORBIDDEN!), [5]=ACDRV_MANUAL, [4]=WPCGATE, [3]=OVPGATE_EN */
+#define SC8585_REG_MODE             0x0EU  /* 0x01 = 2:1 mode (CHG_EN stays 0 in 0x0B!) */
+#define SC8585_REG_OVPGATE_STAT     0x0FU  /* [7]=OVPGATE_STAT */
+#define SC8585_REG_DEV_ID           0x6EU  /* Expected 0x85 */
+#define SC8585_DEV_ID_EXPECTED      0x85U
+#define SC8585_OVP_14V_VAL          0x03U
+#define SC8585_WPC_OVP_21V_VAL      0x0AU
+#define SC8585_BUS_OUT_OVP_2_1_VAL  0x2DU
+#define SC8585_MODE_2TO1_VAL        0x01U
+#define SC8585_CTRL1_CHG_EN         0x80U
+#define SC8585_CTRL1_ACDRV_MANUAL   0x20U
+#define SC8585_CTRL1_OVPGATE_EN     0x08U
+#define SC8585_CTRL1_OVPGATE_ONLY   0x28U  /* ACDRV_MANUAL | OVPGATE_EN, strictly CHG_EN=0 */
 
 typedef struct _O1BATT_SC6601A_SAMPLE {
     uint8_t  valid;
     uint8_t  dev_id;
+    uint8_t  reg_ovp;
     uint8_t  hk_stat;
     uint8_t  chg_stat0;
     uint8_t  chg_stat1;
     uint8_t  reg_adc_ctrl;
+    uint8_t  reg_hk_ctrl2;
+    uint8_t  reg_vindpm;
     uint8_t  reg_iindpm;
     uint8_t  reg_ichg;
     uint8_t  reg_chg_ctrl;
+    uint16_t chg_fault;
     uint32_t vbus_mv;
     uint32_t ibus_ma;
     uint32_t vbat_mv;
@@ -673,15 +713,74 @@ static inline uint32_t o1batt_sc6601_decode_ichg(uint8_t reg_32) {
     return (uint32_t)(reg_32 & 0x7FU) * 50U;
 }
 
-/* STRICT allowlist guard for SC6601A @ 0x61 writes: blocks SHIP_MODE/VBAT/HIZ/OVP/TEST! */
+/* Exact 16-entry VINDPM LUT verified from subpmic_sc6601a_driver.ko .rodata vindpm[] */
+static inline uint8_t o1batt_sc6601_encode_vindpm_idx(uint32_t mv) {
+    static const uint16_t k_vindpm[16] = {
+        4000U, 4100U, 4200U, 4300U, 4400U, 4500U, 4600U, 4700U,
+        4800U, 7600U, 8200U, 8400U, 8600U, 10000U, 10500U, 10700U
+    };
+    uint8_t idx = 0U, i;
+    for (i = 0U; i < 16U; i++) {
+        idx = i;
+        if (mv <= k_vindpm[i]) break;
+    }
+    /* Returns [4:0] with bit 4 (F_VINDPM_DIS) strictly 0 */
+    return (uint8_t)(idx & 0x0FU);
+}
+
+/* STRICT allowlist guard for SC6601A @ 0x61 writes: blocks SHIP_MODE/VBAT/HIZ/OTG/TEST! */
 static inline int o1batt_sc6601_reg_write_allowed(uint8_t reg, uint8_t mask) {
     if (mask == 0U) return 0;
-    if (reg == SC6601A_REG_IINDPM)   return ((mask & ~0x3FU) == 0U);
-    if (reg == SC6601A_REG_ICHG)     return ((mask & ~0x7FU) == 0U);
-    if (reg == SC6601A_REG_CHG_CTRL) return ((mask & ~0x01U) == 0U); /* ONLY bit0 CHG_EN! Never HIZ(bit7)! */
-    if (reg == SC6601A_REG_ADC_CTRL) return ((mask & ~0x80U) == 0U); /* ONLY bit7 ADC_EN */
-    if (reg == SC6601A_REG_WD_CTRL)  return ((mask & ~0x08U) == 0U); /* ONLY bit3 WD_RST */
-    return 0; /* Rejects 0x3B SHIP_MODE, 0x31 VBAT, 0xFC TEST_MODE, and all OVP/OCP regs */
+    if (reg == SC6601A_REG_VAC_VBUS_OVP) return (mask == 0xFFU);       /* ONLY full-byte 0x43 (14V/14V) via helper */
+    if (reg == SC6601A_REG_IINDPM)     return ((mask & ~0x3FU) == 0U);
+    if (reg == SC6601A_REG_ICHG)       return ((mask & ~0x7FU) == 0U);
+    if (reg == SC6601A_REG_VINDPM)     return ((mask & ~0x1FU) == 0U); /* ONLY [4:0] VINDPM_DIS + LUT idx */
+    if (reg == SC6601A_REG_ICO_CTRL)   return ((mask & ~0x40U) == 0U); /* ONLY bit6 ICO_EN */
+    if (reg == SC6601A_REG_CHG_CTRL)   return ((mask & ~0x01U) == 0U); /* ONLY bit0 CHG_EN! Never HIZ(bit7)/OTG(bit1)! */
+    if (reg == SC6601A_REG_ADC_CTRL)   return ((mask & ~0xA0U) == 0U); /* ONLY bit7 ADC_EN & bit5 ADC_FREEZE */
+    if (reg == SC6601A_REG_ADC_FN_DIS) return 1;                       /* Full-byte ADC channel mask (0x02) */
+    if (reg == SC6601A_REG_HK_CTRL2)   return ((mask & ~0x20U) == 0U); /* ONLY bit5 VAC_PD */
+    if (reg == SC6601A_REG_WD_CTRL)    return ((mask & ~0x08U) == 0U); /* ONLY bit3 WD_RST */
+    return 0; /* Rejects 0x3B SHIP_MODE, 0x31 VBAT, 0xFC TEST_MODE, and all other regs */
+}
+
+/* STRICT allowlist guard for SC8585 (@ 0x6E Master / 0x6F Slave):
+ * ONLY verified 14V/12V OVP/2:1-mode/OVPGATE regs, and CTRL1(0x0B) CHG_EN(bit7) MUST ALWAYS BE 0! */
+static inline uint8_t o1batt_sc8585_encode_ovpgate_only(uint8_t cur_ctrl1) {
+    /* Force CHG_EN(bit7)=0 and WPCGATE_EN(bit4)=0; set ACDRV_MANUAL(bit5)|OVPGATE_EN(bit3) */
+    return (uint8_t)((cur_ctrl1 & (uint8_t)(~(SC8585_CTRL1_CHG_EN | 0x10U))) | SC8585_CTRL1_OVPGATE_ONLY);
+}
+
+static inline int o1batt_sc8585_reg_write_allowed(uint8_t reg, uint8_t val) {
+    if (reg == SC8585_REG_USB_OVP)     return (val == SC8585_OVP_14V_VAL);
+    if (reg == SC8585_REG_WPC_OVP)     return (val == SC8585_WPC_OVP_21V_VAL);
+    if (reg == SC8585_REG_BUS_OUT_OVP) return (val == SC8585_BUS_OUT_OVP_2_1_VAL);
+    if (reg == SC8585_REG_MODE)        return (val == SC8585_MODE_2TO1_VAL);
+    if (reg == SC8585_REG_CTRL1) {
+        if ((val & SC8585_CTRL1_CHG_EN) != 0U) return 0; /* HARD RED LINE: NEVER enable charge pump CHG_EN! */
+        return 1;
+    }
+    return 0;
+}
+
+static inline int o1batt_sc8585_safe_write_addr_u8(
+    O1BATT_I2C_BUS *bus, uint8_t slave7, uint8_t reg, uint8_t val, uint32_t *blocked_counter
+) {
+    if (slave7 != SC8585_MASTER_ADDR && slave7 != SC8585_SLAVE_ADDR) {
+        if (blocked_counter) (*blocked_counter)++;
+        return O1BATT_I2C_ERR_GUARD;
+    }
+    if (!o1batt_sc8585_reg_write_allowed(reg, val)) {
+        if (blocked_counter) (*blocked_counter)++;
+        return O1BATT_I2C_ERR_GUARD;
+    }
+    return o1batt_i2c_write_u8(bus, slave7, reg, val);
+}
+
+static inline int o1batt_sc8585_safe_write_u8(
+    O1BATT_I2C_BUS *bus, uint8_t reg, uint8_t val, uint32_t *blocked_counter
+) {
+    return o1batt_sc8585_safe_write_addr_u8(bus, SC8585_MASTER_ADDR, reg, val, blocked_counter);
 }
 
 static inline int o1batt_sc6601_safe_update_bits(
@@ -700,11 +799,27 @@ static inline int o1batt_sc6601_safe_update_bits(
     return o1batt_i2c_write_u8(bus, SC6601A_ADDR, reg, next);
 }
 
-/* Read-only SC6601A @ 0x61 telemetry snapshot */
+/* Strictly set SC6601A 0x04 to binary-verified 0x43 (14V VAC / 14V VBUS OVP) + readback */
+static inline int o1batt_sc6601_set_ovp14_verified(
+    O1BATT_I2C_BUS *bus, uint8_t *rb_out, uint32_t *blocked_counter
+) {
+    uint8_t rb = 0U;
+    int rc = o1batt_sc6601_safe_update_bits(
+        bus, SC6601A_REG_VAC_VBUS_OVP, 0xFFU, SC6601A_OVP_14V_VAL, blocked_counter
+    );
+    if (rc != O1BATT_I2C_OK) return rc;
+    rc = o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_VAC_VBUS_OVP, &rb);
+    if (rb_out) *rb_out = rb;
+    if (rc != O1BATT_I2C_OK) return rc;
+    return (rb == SC6601A_OVP_14V_VAL) ? O1BATT_I2C_OK : O1BATT_I2C_ERR_NOT_READY;
+}
+
+/* Read SC6601A @ 0x61 telemetry snapshot (with ADC_FREEZE bracket when ADC_EN==1) */
 static inline int o1batt_sc6601_read_sample(O1BATT_I2C_BUS *bus, O1BATT_SC6601A_SAMPLE *out) {
-    uint8_t id = 0U, hk = 0U, s0 = 0U, s1 = 0U;
-    uint8_t r_adc = 0U, r_icl = 0U, r_ichg = 0U, r_ctrl = 0U;
-    uint16_t raw_ibus = 0U, raw_vbus = 0U, raw_vbat = 0U, raw_ibat = 0U, raw_tdie = 0U;
+    uint8_t id = 0U, r_ovp = 0U, hk = 0U, hk2 = 0U, s0 = 0U, s1 = 0U;
+    uint8_t r_adc = 0U, r_vindpm = 0U, r_icl = 0U, r_ichg = 0U, r_ctrl = 0U;
+    uint16_t raw_ibus = 0U, raw_vbus = 0U, raw_vbat = 0U, raw_ibat = 0U, raw_tdie = 0U, chg_flt = 0U;
+    uint8_t froze = 0U;
 
     if (!bus || !out) return O1BATT_I2C_ERR_PARAM;
     out->valid = 0U;
@@ -712,13 +827,24 @@ static inline int o1batt_sc6601_read_sample(O1BATT_I2C_BUS *bus, O1BATT_SC6601A_
     if (o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_DEV_ID, &id) != O1BATT_I2C_OK) return O1BATT_I2C_ERR_ABRT;
     if ((id & 0xF0U) != 0x60U) return O1BATT_I2C_ERR_NOT_READY;
 
+    (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_VAC_VBUS_OVP,  &r_ovp);
+    (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_HK_CTRL2,      &hk2);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_HK_INT_STAT,   &hk);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_CHG_INT_STAT0, &s0);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_CHG_INT_STAT1, &s1);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_ADC_CTRL,      &r_adc);
+    (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_VINDPM,        &r_vindpm);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_IINDPM,        &r_icl);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_ICHG,          &r_ichg);
     (void)o1batt_i2c_read_u8(bus, SC6601A_ADDR, SC6601A_REG_CHG_CTRL,      &r_ctrl);
+    (void)o1batt_i2c_read_le16(bus, SC6601A_ADDR, SC6601A_REG_CHG_FAULT,   &chg_flt);
+
+    /* Match stock subpmic_chg_get_adc: freeze 0x0F[5] around BE16 reads when ADC_EN(0x0F[7])==1 */
+    if ((r_adc & 0x80U) != 0U) {
+        if (o1batt_i2c_write_u8(bus, SC6601A_ADDR, SC6601A_REG_ADC_CTRL, (uint8_t)(r_adc | 0x20U)) == O1BATT_I2C_OK) {
+            froze = 1U;
+        }
+    }
 
     (void)o1batt_i2c_read_be16(bus, SC6601A_ADDR, SC6601A_REG_IBUS_ADC, &raw_ibus);
     (void)o1batt_i2c_read_be16(bus, SC6601A_ADDR, SC6601A_REG_VBUS_ADC, &raw_vbus);
@@ -726,25 +852,34 @@ static inline int o1batt_sc6601_read_sample(O1BATT_I2C_BUS *bus, O1BATT_SC6601A_
     (void)o1batt_i2c_read_be16(bus, SC6601A_ADDR, SC6601A_REG_IBAT_ADC, &raw_ibat);
     (void)o1batt_i2c_read_be16(bus, SC6601A_ADDR, SC6601A_REG_TDIE_ADC, &raw_tdie);
 
+    if (froze || ((r_adc & 0x20U) != 0U)) {
+        uint8_t unfrozen = (uint8_t)(r_adc & (uint8_t)(~0x20U));
+        (void)o1batt_i2c_write_u8(bus, SC6601A_ADDR, SC6601A_REG_ADC_CTRL, unfrozen);
+        r_adc = unfrozen;
+    }
+
     out->valid        = 1U;
     out->dev_id       = id;
+    out->reg_ovp      = r_ovp;
     out->hk_stat      = hk;
+    out->reg_hk_ctrl2 = hk2;
     out->chg_stat0    = s0;
     out->chg_stat1    = s1;
     out->reg_adc_ctrl = r_adc;
+    out->reg_vindpm   = r_vindpm;
     out->reg_iindpm   = r_icl;
     out->reg_ichg     = r_ichg;
     out->reg_chg_ctrl = r_ctrl;
+    out->chg_fault    = chg_flt;
     out->ibus_ma      = o1batt_sc6601_decode_ibus_ma(raw_ibus);
     out->vbus_mv      = o1batt_sc6601_decode_vbus_mv(raw_vbus);
     out->vbat_mv      = o1batt_sc6601_decode_vbat_mv(raw_vbat);
     out->ibat_ma      = o1batt_sc6601_decode_ibat_ma(raw_ibat);
     out->die_temp_c   = (raw_tdie > 0U && raw_tdie < 600U) ? o1batt_sc6601_decode_tdie_c(raw_tdie) : 30;
     {
-        /* Xiaomi subpmic_sc6601a_driver.c:3751: online requires HK_INT_STAT BIT(0)&&BIT(1) (0x03).
-         * When live ADC is running (ADC_EN or valid VBAT_ADC), VBUS_ADC (>= 3800 mV) is authoritative
-         * physical truth and overrides stale/latched HK/CHG_STAT bits on jinghu when unplugged (VBUS ~7 mV). */
-        uint32_t adc_live  = (((r_adc & 0x80U) != 0U) || (out->vbat_mv >= 2500U)) ? 1U : 0U;
+        /* Only trust VBUS_ADC as authoritative when ADC_EN (0x0F[7]) is genuinely enabled!
+         * Stale/frozen VBAT_ADC (>= 2500 mV) while ADC_EN==0 MUST NOT override HK/S0 online status. */
+        uint32_t adc_live  = ((r_adc & 0x80U) != 0U) ? 1U : 0U;
         uint32_t hk_online = ((hk & 0x03U) == 0x03U) ? 1U : 0U;
         if (adc_live) {
             out->online = (out->vbus_mv >= 3800U) ? 1U : 0U;
@@ -1065,7 +1200,9 @@ static inline void o1batt_combine_telemetry(
 #define TCPC_REG_MSG_HDR_INFO       0x2EU  /* Quirk #2: write 0x02 + 2B LE to 0x52 */
 #define TCPC_REG_RX_DETECT          0x2FU  /* 0x21=SOP+HardReset */
 #define TCPC_REG_RX_BYTE_CNT        0x30U
-#define TCPC_REG_RX_DATA            0x34U
+#define TCPC_REG_RX_FRAME_TYPE      0x31U
+#define TCPC_REG_RX_HDR             0x32U  /* 2B LE PD Header (verified from sc660x_get_message!) */
+#define TCPC_REG_RX_DATA            0x34U  /* Data objects ONLY (length = RX_BYTE_CNT - 3) */
 #define TCPC_REG_TRANSMIT           0x50U  /* 0x30=SOP retry=3, 0x05=HardReset */
 #define TCPC_REG_TX_BYTE_CNT        0x51U  /* Quirk #1: single block write [6+4*NDO, hdr_lo, hdr_hi, vdos...] */
 #define TCPC_REG_SC_MSG_HDR         0x52U  /* Quirk #2: 2B LE (pr<<8)|(dr<<5) */
@@ -1088,6 +1225,7 @@ static inline void o1batt_combine_telemetry(
 #define TCPC_ALERT_TX_FAILED        0x0010U
 #define TCPC_ALERT_TX_DISCARDED     0x0020U
 #define TCPC_ALERT_TX_SUCCESS       0x0040U
+#define TCPC_ALERT_RX_OVERFLOW      0x0400U
 
 /* USB-PD Control & Data Message Types */
 #define PD_CTRL_GOODCRC             0x01U
@@ -1137,12 +1275,18 @@ static inline void o1batt_pd_filter_cc(uint8_t role_ctrl, uint8_t cc_status, uin
     if (cc2_out) *cc2_out = cc2;
 }
 
-/* Safe PDO selector: strictly Fixed 5V ONLY (<= 5500 mV, <= max_sink_ma <= 3000 mA) */
-static inline int o1batt_pd_select_safe_rdo(
-    const uint32_t *pdos, uint32_t pdo_count, uint32_t max_sink_ma,
+/* Safe PDO selector with hardware 14V OVP interlock:
+ * - ovp14_verified == 0: strictly Fixed 5V ONLY (4500..5500 mV, <= max_sink_ma <= 3000 mA)
+ * - ovp14_verified != 0: prefers Fixed 9V (8500..9500 mV, <= max_sink_ma <= 3000 mA) for Buck fast charge,
+ *                        falls back to Fixed 5V, and ALWAYS rejects > 9500 mV (12V/15V/20V)! */
+static inline int o1batt_pd_select_safe_rdo_ex(
+    const uint32_t *pdos, uint32_t pdo_count, uint32_t max_sink_ma, uint32_t ovp14_verified,
     uint32_t *rdo_out, uint32_t *sel_mv_out, uint32_t *sel_ma_out
 ) {
+    uint32_t best5_pos = 0U, best5_mv = 0U, best5_ma = 0U;
+    uint32_t best9_pos = 0U, best9_mv = 0U, best9_ma = 0U;
     uint32_t best_pos = 0U, best_mv = 0U, best_ma = 0U, i;
+
     if (!pdos || pdo_count == 0U || pdo_count > 7U || !rdo_out) return -1;
     if (max_sink_ma == 0U || max_sink_ma > O1BATT_MAX_SAFE_ICL_MA) {
         max_sink_ma = O1BATT_MAX_SAFE_ICL_MA;
@@ -1155,26 +1299,113 @@ static inline int o1batt_pd_select_safe_rdo(
         if (supply_type != 0U) continue; /* Fixed Supply ONLY */
         mv = ((pdo >> 10) & 0x3FFU) * 50U;
         ma = (pdo & 0x3FFU) * 10U;
-        /* HARD SAFETY FENCE: NEVER request > 5500 mV (protects 6.0V/6.5V VBUS_OVP!) */
-        if (mv < 4500U || mv > O1BATT_MAX_SAFE_PDO_MV) continue;
         if (ma == 0U) continue;
         op_ma = (ma > max_sink_ma) ? max_sink_ma : ma;
-        if (op_ma > best_ma) {
-            best_pos = i + 1U;
-            best_mv  = mv;
-            best_ma  = op_ma;
+
+        if (mv >= 4500U && mv <= O1BATT_MAX_SAFE_PDO_MV) {
+            if (op_ma > best5_ma) {
+                best5_pos = i + 1U;
+                best5_mv  = mv;
+                best5_ma  = op_ma;
+            }
+        } else if (ovp14_verified && mv >= 8500U && mv <= O1BATT_MAX_SAFE_PDO_9V_MV) {
+            if (op_ma > best9_ma) {
+                best9_pos = i + 1U;
+                best9_mv  = mv;
+                best9_ma  = op_ma;
+            }
         }
     }
-    if (best_pos == 0U) return -1;
+
+    if (ovp14_verified && best9_pos != 0U) {
+        best_pos = best9_pos;
+        best_mv  = best9_mv;
+        best_ma  = best9_ma;
+    } else if (best5_pos != 0U) {
+        best_pos = best5_pos;
+        best_mv  = best5_mv;
+        best_ma  = best5_ma;
+    } else {
+        return -1;
+    }
 
     {
         uint32_t op_10ma = best_ma / 10U;
-        /* ObjectPos[30:28] | USB_Comm_Cap[25]=1 | OpCurr[19:10] | MaxCurr[9:0] */
-        *rdo_out = (best_pos << 28) | (1U << 25) | ((op_10ma & 0x3FFU) << 10) | (op_10ma & 0x3FFU);
+        /* ObjectPos[30:28] | USB_Comm_Cap[25]=1 | NoUsbSuspend[24]=1 | OpCurr[19:10] | MaxCurr[9:0] */
+        *rdo_out = (best_pos << 28) | (1U << 25) | (1U << 24) | ((op_10ma & 0x3FFU) << 10) | (op_10ma & 0x3FFU);
     }
     if (sel_mv_out) *sel_mv_out = best_mv;
     if (sel_ma_out) *sel_ma_out = best_ma;
     return 0;
+}
+
+static inline int o1batt_pd_select_safe_rdo(
+    const uint32_t *pdos, uint32_t pdo_count, uint32_t max_sink_ma,
+    uint32_t *rdo_out, uint32_t *sel_mv_out, uint32_t *sel_ma_out
+) {
+    return o1batt_pd_select_safe_rdo_ex(pdos, pdo_count, max_sink_ma, 0U, rdo_out, sel_mv_out, sel_ma_out);
+}
+
+/* Silicon-verified SC660X RX message reader (sc660x_get_message):
+ * Reads 4-byte burst at 0x30..0x33 [RX_BYTE_CNT, FRAME_TYPE, HDR_LO, HDR_HI] + 0x34.. RX_DATA! */
+static inline int o1batt_pd_read_rx_msg(
+    O1BATT_I2C_BUS *bus, uint16_t *hdr_out, uint32_t *objs_out, uint8_t *ndo_out
+) {
+    uint8_t hdr4[4];
+    uint8_t rxcnt, ndo, k;
+    uint16_t hdr;
+    uint8_t clr[2];
+
+    if (!bus || !hdr_out || !ndo_out) return O1BATT_I2C_ERR_PARAM;
+    *hdr_out = 0U;
+    *ndo_out = 0U;
+
+    if (o1batt_i2c_read_block(bus, SC6601A_PD_ADDR, TCPC_REG_RX_BYTE_CNT, hdr4, 4U) != O1BATT_I2C_OK) {
+        return O1BATT_I2C_ERR_ABRT;
+    }
+
+    rxcnt = hdr4[0];
+    hdr   = (uint16_t)((uint16_t)hdr4[2] | ((uint16_t)hdr4[3] << 8));
+    ndo   = (uint8_t)((hdr >> 12) & 0x07U);
+
+    if (rxcnt < 3U) {
+        clr[0] = (uint8_t)((TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_OVERFLOW) & 0xFFU);
+        clr[1] = (uint8_t)(((TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_OVERFLOW) >> 8) & 0xFFU);
+        (void)o1batt_i2c_write_block(bus, SC6601A_PD_ADDR, TCPC_REG_ALERT, clr, 2U);
+        return O1BATT_I2C_ERR_NOT_READY;
+    }
+
+    if (ndo > 0U && rxcnt > 3U && objs_out) {
+        uint8_t raw[28];
+        uint32_t dbytes = (uint32_t)rxcnt - 3U;
+        uint8_t max_obj;
+        if (dbytes > 28U) dbytes = 28U;
+        if (o1batt_i2c_read_block(bus, SC6601A_PD_ADDR, TCPC_REG_RX_DATA, raw, dbytes) == O1BATT_I2C_OK) {
+            max_obj = (uint8_t)(dbytes / 4U);
+            if (ndo > max_obj) ndo = max_obj;
+            if (ndo > 7U) ndo = 7U;
+            for (k = 0U; k < ndo; k++) {
+                uint32_t off = 4U * (uint32_t)k;
+                objs_out[k] = (uint32_t)raw[off] |
+                              ((uint32_t)raw[off + 1U] << 8) |
+                              ((uint32_t)raw[off + 2U] << 16) |
+                              ((uint32_t)raw[off + 3U] << 24);
+            }
+        } else {
+            ndo = 0U;
+        }
+    } else if (ndo > 0U && rxcnt <= 3U) {
+        ndo = 0U;
+    }
+
+    /* Immediately release RX buffer via W1C ALERT (RX_STATUS | RX_OVERFLOW) */
+    clr[0] = (uint8_t)((TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_OVERFLOW) & 0xFFU);
+    clr[1] = (uint8_t)(((TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_OVERFLOW) >> 8) & 0xFFU);
+    (void)o1batt_i2c_write_block(bus, SC6601A_PD_ADDR, TCPC_REG_ALERT, clr, 2U);
+
+    *hdr_out = hdr;
+    *ndo_out = ndo;
+    return O1BATT_I2C_OK;
 }
 
 /* Quirk #2: Southchip SetMsgHeader dual-write */
@@ -1248,9 +1479,9 @@ static inline int o1batt_pd_probe_and_init(O1BATT_I2C_BUS *bus, O1BATT_PD_STATE 
     pd->last_pwr_status = pwr;
     pd->last_role_ctrl  = role;
 
-    /* Coexistence guard: if o1dp.sys already initialized TCPC & holds an active attached contract,
-     * do NOT reset TCPC registers! Preserve contract non-destructively. */
-    if ((rx_det & 0x21U) == 0x21U && (cc & 0x0FU) != 0U && (pwr & 0x04U) != 0U) {
+    /* Coexistence guard: ONLY preserve o1dp contract if genuinely attached as Sink seeing partner Rp
+     * (cc & 0x10 != 0). Do NOT treat UEFI's forced OTG ROLE=0x15 + CC=0x01 (Ra) + VBUS as DP_PRESERVED! */
+    if ((rx_det & 0x21U) == 0x21U && (cc & 0x10U) != 0U && (cc & 0x0FU) != 0U && (pwr & 0x04U) != 0U) {
         pd->flags |= (O1BATT_PD_FLAG_ATTACHED | O1BATT_PD_FLAG_DP_PRESERVED);
         pd->initialized = 1U;
         return O1BATT_I2C_OK;
@@ -1277,7 +1508,10 @@ static inline int o1batt_pd_probe_and_init(O1BATT_I2C_BUS *bus, O1BATT_PD_STATE 
     (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_SC_INT_MASK2, 0x20U);
     (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_RX_DETECT, 0x21U);
 
-    if (pd->drp_mode == O1BATT_DRP_FORCE_SINK) {
+    if (pd->drp_mode == O1BATT_DRP_FORCE_SINK ||
+        (pd->board_id == O1BATT_BOARD_VIOLIN && (pwr & 0x04U) != 0U &&
+         (cc & 0x10U) == 0U && (cc & 0x03U) != 2U && ((cc >> 2) & 0x03U) != 2U)) {
+        /* Force Rd/Rd Sink immediately when booted plugged in under UEFI ROLE=0x15 (no replug needed!) */
         (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL, 0x0AU);
     } else {
         (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL, 0x55U);
@@ -1356,10 +1590,11 @@ static inline int o1batt_pd_step(
 
     /* Case 2: Branch A — Partner presents Rp (CONNECT_RESULT bit4 == 1): Charger or PD Dock! */
     if ((cc & 0x10U) != 0U) {
-        /* CRITICAL: Immediately turn off UEFI-forced OTG 5V boost to prevent VBUS collision! */
-        if (pd->otg_boost_on || !was_attached) {
+        /* CRITICAL: Immediately turn off UEFI-forced OTG 5V boost (even if already attached on boot!) */
+        if (pd->otg_boost_on || !was_attached || !pd->reserved0) {
             if (otg_gpio_fn) otg_gpio_fn(otg_ctx, pd->board_id, 0);
             pd->otg_boost_on = 0U;
+            pd->reserved0    = 1U; /* uefi_otg_cleared */
             pd->flags &= ~O1BATT_PD_FLAG_OTG_BOOST_ON;
         }
 
@@ -1379,70 +1614,53 @@ static inline int o1batt_pd_step(
             (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_RX_DETECT, 0x21U);
         }
 
-        /* Process incoming USB-PD message if RX_STATUS alert set */
+        /* Process incoming USB-PD message if RX_STATUS alert set (using verified 0x30..0x33 + 0x34 layout) */
         if ((alert & TCPC_ALERT_RX_STATUS) != 0U) {
-            uint8_t rxcnt = 0U;
-            if (o1batt_i2c_read_u8(bus, SC6601A_PD_ADDR, TCPC_REG_RX_BYTE_CNT, &rxcnt) == O1BATT_I2C_OK && rxcnt >= 3U) {
-                uint8_t rxbuf[32];
-                uint32_t payload = (uint32_t)rxcnt - 1U;
-                if (payload > 30U) payload = 30U;
-                if (o1batt_i2c_read_block(bus, SC6601A_PD_ADDR, TCPC_REG_RX_DATA, rxbuf, payload) == O1BATT_I2C_OK) {
-                    uint16_t hdr  = (uint16_t)((uint16_t)rxbuf[0] | ((uint16_t)rxbuf[1] << 8));
-                    uint8_t  type = (uint8_t)(hdr & 0x1FU);
-                    uint8_t  ndo  = (uint8_t)((hdr >> 12) & 0x07U);
+            uint16_t hdr = 0U;
+            uint32_t pdos[7];
+            uint8_t  ndo = 0U;
+            if (o1batt_pd_read_rx_msg(bus, &hdr, pdos, &ndo) == O1BATT_I2C_OK) {
+                uint8_t type = (uint8_t)(hdr & 0x1FU);
 
-                    if (ndo > 0U && type == PD_DATA_SOURCE_CAP) {
-                        uint32_t pdos[7];
-                        uint32_t rdo = 0U, smv = 0U, sma = 0U;
-                        uint8_t k;
-                        if (ndo > 7U) ndo = 7U;
-                        for (k = 0U; k < ndo; k++) {
-                            uint32_t off = 2U + 4U * (uint32_t)k;
-                            if (off + 4U <= payload) {
-                                pdos[k] = (uint32_t)rxbuf[off] |
-                                          ((uint32_t)rxbuf[off + 1U] << 8) |
-                                          ((uint32_t)rxbuf[off + 2U] << 16) |
-                                          ((uint32_t)rxbuf[off + 3U] << 24);
-                            } else {
-                                pdos[k] = 0U;
-                            }
+                if (ndo > 0U && type == PD_DATA_SOURCE_CAP) {
+                    uint32_t rdo = 0U, smv = 0U, sma = 0U;
+                    uint32_t ovp14_ok = ((pd->flags & O1BATT_PD_FLAG_OVP14_VERIFIED) != 0U) ? 1U : 0U;
+                    if (o1batt_pd_select_safe_rdo_ex(pdos, ndo, pd->max_sink_ma, ovp14_ok, &rdo, &smv, &sma) == 0) {
+                        if (o1batt_pd_send_msg(bus, pd, PD_DATA_REQUEST, &rdo, 1U) == O1BATT_I2C_OK) {
+                            pd->contract_mv = smv;
+                            pd->contract_ma = sma;
                         }
-                        if (o1batt_pd_select_safe_rdo(pdos, ndo, pd->max_sink_ma, &rdo, &smv, &sma) == 0) {
-                            if (o1batt_pd_send_msg(bus, pd, PD_DATA_REQUEST, &rdo, 1U) == O1BATT_I2C_OK) {
-                                pd->contract_mv = smv;
-                                pd->contract_ma = sma;
-                            }
-                        }
-                    } else if (ndo == 0U && type == PD_CTRL_PS_RDY) {
-                        pd->flags |= O1BATT_PD_FLAG_CONTRACT_ACTIVE;
-                        /* Pass-through charging: request DR_Swap (0x09) to become USB Host (DFP) while Sink! */
-                        if ((pd->drp_mode == O1BATT_DRP_AUTO || pd->drp_mode == O1BATT_DRP_SINK_HOST_PASSTHRU) &&
-                            pd->data_role == O1BATT_PD_DR_UFP &&
-                            (pd->flags & O1BATT_PD_FLAG_DR_SWAP_DONE) == 0U) {
-                            (void)o1batt_pd_send_msg(bus, pd, PD_CTRL_DR_SWAP, NULL, 0U);
-                        }
-                    } else if (ndo == 0U && type == PD_CTRL_ACCEPT) {
-                        if ((pd->flags & O1BATT_PD_FLAG_CONTRACT_ACTIVE) != 0U &&
-                            pd->data_role == O1BATT_PD_DR_UFP &&
-                            (pd->drp_mode == O1BATT_DRP_AUTO || pd->drp_mode == O1BATT_DRP_SINK_HOST_PASSTHRU)) {
-                            /* DR_Swap accepted -> Sink (charging) + DFP (USB Host)! */
-                            pd->data_role = O1BATT_PD_DR_DFP;
-                            pd->flags |= (O1BATT_PD_FLAG_PASSTHRU_ACTIVE | O1BATT_PD_FLAG_DR_SWAP_DONE);
-                            (void)o1batt_pd_set_msg_header(bus, O1BATT_PD_PR_SINK, O1BATT_PD_DR_DFP);
-                        }
-                    } else if (ndo == 0U && type == PD_CTRL_DR_SWAP) {
-                        /* Partner initiated DR_Swap: accept if switching to DFP while Sink */
-                        if (pd->data_role == O1BATT_PD_DR_UFP) {
-                            (void)o1batt_pd_send_msg(bus, pd, PD_CTRL_ACCEPT, NULL, 0U);
-                            pd->data_role = O1BATT_PD_DR_DFP;
-                            pd->flags |= (O1BATT_PD_FLAG_PASSTHRU_ACTIVE | O1BATT_PD_FLAG_DR_SWAP_DONE);
-                            (void)o1batt_pd_set_msg_header(bus, O1BATT_PD_PR_SINK, O1BATT_PD_DR_DFP);
-                        } else {
-                            (void)o1batt_pd_send_msg(bus, pd, PD_CTRL_REJECT, NULL, 0U);
-                        }
+                    }
+                } else if (ndo == 0U && type == PD_CTRL_PS_RDY) {
+                    pd->flags |= O1BATT_PD_FLAG_CONTRACT_ACTIVE;
+                    /* Pass-through charging: request DR_Swap (0x09) to become USB Host (DFP) while Sink! */
+                    if ((pd->drp_mode == O1BATT_DRP_AUTO || pd->drp_mode == O1BATT_DRP_SINK_HOST_PASSTHRU) &&
+                        pd->data_role == O1BATT_PD_DR_UFP &&
+                        (pd->flags & O1BATT_PD_FLAG_DR_SWAP_DONE) == 0U) {
+                        (void)o1batt_pd_send_msg(bus, pd, PD_CTRL_DR_SWAP, NULL, 0U);
+                    }
+                } else if (ndo == 0U && type == PD_CTRL_ACCEPT) {
+                    if ((pd->flags & O1BATT_PD_FLAG_CONTRACT_ACTIVE) != 0U &&
+                        pd->data_role == O1BATT_PD_DR_UFP &&
+                        (pd->drp_mode == O1BATT_DRP_AUTO || pd->drp_mode == O1BATT_DRP_SINK_HOST_PASSTHRU)) {
+                        /* DR_Swap accepted -> Sink (charging) + DFP (USB Host)! */
+                        pd->data_role = O1BATT_PD_DR_DFP;
+                        pd->flags |= (O1BATT_PD_FLAG_PASSTHRU_ACTIVE | O1BATT_PD_FLAG_DR_SWAP_DONE);
+                        (void)o1batt_pd_set_msg_header(bus, O1BATT_PD_PR_SINK, O1BATT_PD_DR_DFP);
+                    }
+                } else if (ndo == 0U && type == PD_CTRL_DR_SWAP) {
+                    /* Partner initiated DR_Swap: accept if switching to DFP while Sink */
+                    if (pd->data_role == O1BATT_PD_DR_UFP) {
+                        (void)o1batt_pd_send_msg(bus, pd, PD_CTRL_ACCEPT, NULL, 0U);
+                        pd->data_role = O1BATT_PD_DR_DFP;
+                        pd->flags |= (O1BATT_PD_FLAG_PASSTHRU_ACTIVE | O1BATT_PD_FLAG_DR_SWAP_DONE);
+                        (void)o1batt_pd_set_msg_header(bus, O1BATT_PD_PR_SINK, O1BATT_PD_DR_DFP);
+                    } else {
+                        (void)o1batt_pd_send_msg(bus, pd, PD_CTRL_REJECT, NULL, 0U);
                     }
                 }
             }
+            alert &= (uint16_t)(~(TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_OVERFLOW));
         }
         /* Clear handled alerts (W1C) */
         if (alert != 0U) {
@@ -1455,6 +1673,21 @@ static inline int o1batt_pd_step(
 
     /* Case 3: Branch B — Partner presents Rd (CONNECT_RESULT == 0, cc1/cc2 == 2): Bus-powered USB peripheral! */
     if (cc1 != 2U && cc2 != 2U) {
+        /* Stuck in UEFI forced Rp (ROLE=0x15) with Ra/no-Rd device: exit ROLE=0x15 cleanly! */
+        if ((role & 0x40U) == 0U && pd->drp_mode != O1BATT_DRP_FORCE_SINK) {
+            if ((pwr & 0x04U) != 0U) {
+                /* External VBUS already present (booted plugged in): switch to Sink Rd/Rd immediately! */
+                if (otg_gpio_fn) otg_gpio_fn(otg_ctx, pd->board_id, 0);
+                pd->otg_boost_on = 0U;
+                pd->reserved0    = 1U;
+                pd->flags &= ~(O1BATT_PD_FLAG_OTG_BOOST_ON | O1BATT_PD_FLAG_DP_PRESERVED);
+                (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL, 0x0AU);
+            } else {
+                /* No VBUS and no Rd device: re-arm DRP LOOK4CONNECTION */
+                (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL, 0x55U);
+                (void)o1batt_i2c_write_u8(bus, SC6601A_PD_ADDR, TCPC_REG_COMMAND,   0x99U);
+            }
+        }
         return O1BATT_I2C_OK; /* Ignore Ra-only (e-marked cable without device) */
     }
     if (pd->drp_mode == O1BATT_DRP_FORCE_SINK) {

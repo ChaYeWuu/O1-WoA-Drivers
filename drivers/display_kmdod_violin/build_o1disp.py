@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Host-test, cross-compile (WSL Ubuntu-24.04 clang), verify 0 SIMD & imports, and sign o1disp.sys."""
 import hashlib
-import os
 import re
 import subprocess
 import sys
@@ -10,17 +9,9 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parent.parent
-OUT = HERE / "out"
-SIGNER_DIR = REPO_ROOT / "tools"
-THUMBPRINT = os.environ.get("O1_THUMBPRINT", "")
-
-
-def to_wsl(p: Path) -> str:
-    s = str(p.resolve()).replace("\\", "/")
-    if len(s) >= 2 and s[1] == ":":
-        return f"/mnt/{s[0].lower()}{s[2:]}"
-    return s
+OUT = Path(r"D:\violin_woa\out\drivers\o1disp")
+SIGNER_DIR = Path(r"D:\violin_woa\refs\O1-WoA-Drivers\tools")
+THUMBPRINT = "40C8C02BFD7285679C579B4AB86F7A56B72095D3"
 
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -71,12 +62,10 @@ def wsl(cmd: str) -> str:
 
 
 def main() -> None:
-    here_wsl = to_wsl(HERE)
-    out_wsl = to_wsl(OUT)
     # 1. Host unit tests (WSL gcc)
     out_test = wsl(
-        f"gcc -O2 -Wall -Wextra -Werror -I'{here_wsl}' "
-        f"'{here_wsl}/test_disp_host.c' -o /tmp/o1disp_host_test "
+        "gcc -O2 -Wall -Wextra -Werror -I/mnt/d/violin_woa/work/drivers/violin_disp "
+        "/mnt/d/violin_woa/work/drivers/violin_disp/test_disp_host.c -o /tmp/o1disp_host_test "
         "&& /tmp/o1disp_host_test"
     )
     print(out_test.strip())
@@ -89,22 +78,22 @@ rm -rf "$BLD" && mkdir -p "$BLD"
 cat > "$BLD/ntoskrnl.def" <<'EOF'
 {NTOS_DEF}EOF
 lld-link /dll /noentry /machine:arm64 /def:"$BLD/ntoskrnl.def" /out:"$BLD/ntos_d.dll" /implib:"$BLD/ntoskrnl.lib"
-clang --target=aarch64-pc-windows-msvc -O2 -ffreestanding -mgeneral-regs-only \\
-      -fno-stack-protector -fno-stack-check -fno-builtin -Wall -Wextra -Werror \\
-      -c '{here_wsl}/o1disp.c' -o "$BLD/o1disp.obj"
-lld-link /dll /driver /nodefaultlib /subsystem:native /entry:DriverEntry /machine:arm64 /base:0x140000000 \\
-         /out:'{out_wsl}/o1disp.sys' \\
+clang --target=aarch64-pc-windows-msvc -O2 -ffreestanding -mgeneral-regs-only \
+      -fno-stack-protector -fno-stack-check -fno-builtin -Wall -Wextra -Werror \
+      -c /mnt/d/violin_woa/work/drivers/violin_disp/o1disp.c -o "$BLD/o1disp.obj"
+lld-link /dll /driver /nodefaultlib /subsystem:native /entry:DriverEntry /machine:arm64 /base:0x140000000 \
+         /out:/mnt/d/violin_woa/out/drivers/o1disp/o1disp.sys \
          "$BLD/o1disp.obj" "$BLD/ntoskrnl.lib"
 """
     wsl(build_sh)
 
     # 3. Verify imports + zero SIMD/FP instructions
-    imp_out = wsl(f"llvm-readobj --coff-imports '{out_wsl}/o1disp.sys'")
+    imp_out = wsl("llvm-readobj --coff-imports /mnt/d/violin_woa/out/drivers/o1disp/o1disp.sys")
     dlls = sorted(set(re.findall(r"Name:\s+(\S+)", imp_out)))
     print(f"[PASS] o1disp.sys imported DLLs: {dlls}")
     assert {d.lower() for d in dlls} == {"ntoskrnl.exe"}, f"Unexpected DLLs: {dlls}"
 
-    dis = wsl(f"llvm-objdump -d '{out_wsl}/o1disp.sys'")
+    dis = wsl("llvm-objdump -d /mnt/d/violin_woa/out/drivers/o1disp/o1disp.sys")
     simd_re = re.compile(r"\b([vqsdh]\d+|fmov|fadd|fmul|movi|ld1|st1)\b")
     bad = []
     for line in dis.splitlines():
@@ -126,16 +115,14 @@ lld-link /dll /driver /nodefaultlib /subsystem:native /entry:DriverEntry /machin
     out_cat = OUT / "o1disp.cat"
     out_inf.write_bytes((HERE / "o1disp.inf").read_bytes())
 
-    if THUMBPRINT:
-        sys.path.insert(0, str(SIGNER_DIR))
-        import o1_cat_signer as signer
-        signer.O1_THUMBPRINT = THUMBPRINT
-        signer.sign_authenticode_sha256(out_sys)
-        cat_info = signer.build_and_sign_cat(out_cat, [out_inf, out_sys])
-        print(f"[OK] {out_sys} ({out_sys.stat().st_size} B) sha256={hashlib.sha256(out_sys.read_bytes()).hexdigest()}")
-        print(f"[OK] {out_cat} ({cat_info['size']} B) sha256={cat_info['sha256']} members={list(cat_info['member_hashes'].keys())}")
-    else:
-        print(f"[OK] {out_sys} ({out_sys.stat().st_size} B) sha256={hashlib.sha256(out_sys.read_bytes()).hexdigest()} (unsigned; set O1_THUMBPRINT to sign)")
+    sys.path.insert(0, str(SIGNER_DIR))
+    import o1_cat_signer as signer
+    signer.O1_THUMBPRINT = THUMBPRINT
+    signer.sign_authenticode_sha256(out_sys)
+    cat_info = signer.build_and_sign_cat(out_cat, [out_inf, out_sys])
+
+    print(f"[OK] {out_sys} ({out_sys.stat().st_size} B) sha256={hashlib.sha256(out_sys.read_bytes()).hexdigest()}")
+    print(f"[OK] {out_cat} ({cat_info['size']} B) sha256={cat_info['sha256']} members={list(cat_info['member_hashes'].keys())}")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = o1disp.cat
-DriverVer   = 12/23/2026,1.0.0.10
+DriverVer   = 12/27/2026,1.0.0.11
 PnpLockdown = 1
 
 [DestinationDirs]

@@ -1,0 +1,92 @@
+; Xiaomi Pad 7S Pro (violin / XRING O1) Native Windows 11 ARM64 WaveRT + Topology Speaker Driver
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = o1audio.cat
+DriverVer   = 12/27/2026,1.0.1.1
+PnpLockdown = 1
+
+[DestinationDirs]
+O1Audio.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+o1audio.sys = 1,,
+
+[Manufacturer]
+%MfgName% = O1AudioModels,NTarm64
+
+[O1AudioModels.NTarm64]
+%O1Audio.DeviceDesc% = O1Audio_Install, ACPI\XRNG0A01
+
+[O1Audio_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = O1Audio.CopyFiles
+AddReg    = O1Audio.AddReg
+
+[O1Audio.CopyFiles]
+o1audio.sys,,,0x100
+
+[O1Audio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,o1audio.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%O1Audio.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%O1Audio.DeviceDesc%
+
+[O1Audio_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Wave%,O1Audio.I.Wave
+AddInterface = %KSCATEGORY_RENDER%,%KSNAME_Wave%,O1Audio.I.Wave
+AddInterface = %KSCATEGORY_REALTIME%,%KSNAME_Wave%,O1Audio.I.Wave
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Topology%,O1Audio.I.Topology
+AddInterface = %KSCATEGORY_TOPOLOGY%,%KSNAME_Topology%,O1Audio.I.Topology
+
+[O1Audio.I.Wave]
+AddReg = O1Audio.I.Wave.AddReg
+
+[O1Audio.I.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%O1Audio.Wave.szPname%
+
+[O1Audio.I.Topology]
+AddReg = O1Audio.I.Topology.AddReg
+
+[O1Audio.I.Topology.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%O1Audio.Topology.szPname%
+
+[O1Audio_Install.NT.Services]
+AddService = o1audio, 0x00000002, O1Audio.Service
+
+[O1Audio.Service]
+DisplayName    = %O1Audio.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\o1audio.sys
+LoadOrderGroup = Extended Base
+
+[Strings]
+ProviderName             = "XRING O1 WoA"
+MfgName                  = "Xiaomi / Cirrus Logic / XRING O1"
+DiskName                 = "Xiaomi Pad 7S Pro Audio Driver Disk"
+O1Audio.DeviceDesc       = "Xiaomi Pad 7S Pro Speakers (6x CS35L43 + HiFi5 ADSP)"
+O1Audio.ServiceDesc      = "Xiaomi Pad 7S Pro Native WaveRT Audio Driver"
+O1Audio.Wave.szPname     = "Xiaomi Pad 7S Pro Speakers"
+O1Audio.Topology.szPname = "Xiaomi Pad 7S Pro Speakers Mixer"
+
+Proxy.CLSID              = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO         = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER        = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_TOPOLOGY      = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSCATEGORY_REALTIME      = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSNAME_Wave              = "Wave"
+KSNAME_Topology          = "Topology"

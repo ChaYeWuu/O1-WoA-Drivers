@@ -29,7 +29,7 @@
  * ========================================================================= */
 
 #if defined(O1BATT_TARGET_VIOLIN)
-#define O1BATT_DEFAULT_BOARD_ID     O1BATT_BOARD_JINGHU
+#define O1BATT_DEFAULT_BOARD_ID     O1BATT_BOARD_VIOLIN
 #define O1BATT_DEFAULT_TOPO         O1BATT_TOPO_DUAL_PARALLEL
 #define O1BATT_STR_DEVICE_NAME      L"O81A_10610mah_120w"
 #define O1BATT_STR_UNIQUE_ID        L"XRNG_O1_VIOLIN_BATT0"
@@ -475,15 +475,27 @@ typedef struct _O1BATT_DEV_EXT {
     PVOID                  va_i2c6;       /* 0xEC106000, size 0x1000 */
     PVOID                  va_i2c9;       /* 0xEC109000, size 0x1000 */
     PVOID                  va_i2c20;      /* 0xEC10E000, size 0x1000 */
+    PVOID                  va_gpio3;      /* 0xEC128000, size 0x80 (GPIO_107 SC8585 Master NLPM) */
+    PVOID                  va_gpio4;      /* 0xEC128080, size 0x80 (GPIO_119 SC8585 Slave NLPM) */
     PVOID                  va_gpio6;      /* 0xEC128180, size 0x80 */
     PVOID                  va_gpio7;      /* 0xEC128200, size 0x80 */
     PVOID                  va_spmi;       /* 0xE0001000, size 0x1000 */
 
-    O1BATT_I2C_BUS         bus_i2c20;     /* Primary bq27z561 @ 0x55 */
-    O1BATT_I2C_BUS         bus_i2c9;      /* Optional slave bq27z561 @ 0x55 */
+    O1BATT_I2C_BUS         bus_i2c20;     /* Primary bq27z561 @ 0x55 & SC8585 Master @ 0x6E */
+    O1BATT_I2C_BUS         bus_i2c9;      /* Optional slave bq27z561 @ 0x55 & SC8585 Slave @ 0x6F */
     O1BATT_I2C_BUS         bus_i2c6;      /* SC6601A @ 0x61 & TCPC @ 0x62 */
     uint32_t               i2c9_fg_probed;
     uint32_t               i2c9_fg_present;
+    uint32_t               uefi_otg_cleared;
+    uint32_t               sc8585_awake;
+    uint32_t               ovp14_verified;
+    uint32_t               pd_negotiation_attempted;
+    uint8_t                sc8585_dev_id;
+    uint8_t                sc8585_usb_ovp;
+    uint8_t                sc8585_bus_out_ovp;
+    uint8_t                sc8585_ctrl1;
+    uint8_t                sc8585_ovpgate_stat;
+    uint8_t                _sc8585_pad[3];
 
     /* Cross-driver synchronization events (IoCreateSynchronizationEvent!) */
     HANDLE                 h_spmi_sync;
@@ -580,6 +592,22 @@ static size_t o1b_fmt_i32(char *dst, int32_t v) {
     return o1b_fmt_u32(dst, (uint32_t)v);
 }
 
+static size_t o1b_fmt_hex8(char *dst, uint8_t v) {
+    static const char hx[] = "0123456789ABCDEF";
+    dst[0] = hx[(v >> 4) & 0x0FU];
+    dst[1] = hx[v & 0x0FU];
+    return 2U;
+}
+
+static size_t o1b_fmt_hex32(char *dst, uint32_t v) {
+    size_t p = 0U;
+    p += o1b_fmt_hex8(dst + p, (uint8_t)((v >> 24) & 0xFFU));
+    p += o1b_fmt_hex8(dst + p, (uint8_t)((v >> 16) & 0xFFU));
+    p += o1b_fmt_hex8(dst + p, (uint8_t)((v >> 8) & 0xFFU));
+    p += o1b_fmt_hex8(dst + p, (uint8_t)(v & 0xFFU));
+    return p;
+}
+
 static size_t o1b_fmt_str(char *dst, const char *s) {
     size_t n = 0U;
     while (s[n] != '\0') { dst[n] = s[n]; n++; }
@@ -627,13 +655,21 @@ static void o1b_log_status(const char *tag, const O1BATT_STATUS_INFO *s) {
  * Hardware Mapping, GPIO OTG Control, Pinmux & SPMI Ch1 Read
  * ========================================================================= */
 
+static void o1b_sleep_ms(O1BATT_DEV_EXT *ext, uint32_t ms) {
+    LARGE_INTEGER dt;
+    if (ms == 0U) return;
+    if (ext && ext->started) {
+        dt.QuadPart = -((LONGLONG)ms * 10000LL);
+        (void)KeWaitForSingleObject(&ext->stop_event, 0, 0, 0, &dt);
+    } else {
+        uint32_t i;
+        for (i = 0U; i < ms; i++) KeStallExecutionProcessor(1000U);
+    }
+}
+
 static void o1b_gpio_set_bit(PVOID gpio_base, uint32_t bit, int val) {
     uint32_t ddr, sub, dr_off, dr_val;
     if (!gpio_base || bit >= 32U) return;
-    ddr = o1b_mmio_rd32(gpio_base, O1_GPIO_DDR);
-    if ((ddr & (1U << bit)) == 0U) {
-        o1b_mmio_wr32(gpio_base, O1_GPIO_DDR, ddr | (1U << bit));
-    }
     if (bit < 16U) {
         sub    = bit;
         dr_off = O1_GPIO_DR0;
@@ -641,11 +677,21 @@ static void o1b_gpio_set_bit(PVOID gpio_base, uint32_t bit, int val) {
         sub    = bit - 16U;
         dr_off = O1_GPIO_DR1;
     }
+    /* Write hiword-masked DR before enabling DDR output to avoid output glitch */
     dr_val = (1U << (sub + 16U)) | ((val ? 1U : 0U) << sub);
     o1b_mmio_wr32(gpio_base, dr_off, dr_val);
+    ddr = o1b_mmio_rd32(gpio_base, O1_GPIO_DDR);
+    if ((ddr & (1U << bit)) == 0U) {
+        o1b_mmio_wr32(gpio_base, O1_GPIO_DDR, ddr | (1U << bit));
+    }
 }
 
-/* Safe board-aware OTG 5V boost GPIO control (otg_en differs: jinghu=GPIO_229, dijun=GPIO_230!) */
+static uint32_t o1b_gpio_get_bit(PVOID gpio_base, uint32_t bit) {
+    if (!gpio_base || bit >= 32U) return 0U;
+    return (o1b_mmio_rd32(gpio_base, O1_GPIO_EXT) >> bit) & 1U;
+}
+
+/* Safe board-aware OTG 5V boost GPIO control (otg_en differs: jinghu/violin=GPIO_229, dijun=GPIO_230!) */
 static void o1b_otg_gpio_cb(void *ctx, uint32_t board_id, int enable) {
     O1BATT_DEV_EXT *ext = (O1BATT_DEV_EXT *)ctx;
     uint32_t otg_en_bit;
@@ -659,6 +705,333 @@ static void o1b_otg_gpio_cb(void *ctx, uint32_t board_id, int enable) {
     } else {
         o1b_gpio_set_bit(ext->va_gpio7, otg_en_bit, 0);
         o1b_gpio_set_bit(ext->va_gpio6, O1_GPIO6_BIT_OTG_BOOST_EN, 0);
+        o1b_gpio_set_bit(ext->va_gpio6, O1_GPIO6_BIT_VBUSP, 0);
+    }
+}
+
+/* Configure NS-safe (< 0x800) PERI_IOM pinmux for I2C9 (PAD_GPIO_205/206 -> func 1) */
+static void o1b_configure_ns_pinmux_i2c9(O1BATT_DEV_EXT *ext) {
+    if (!ext || !ext->va_peri_iom) return;
+    if (o1batt_prj060_offset_allowed(O1_PERI_IOM_I2C9_SCL)) {
+        uint32_t v = o1b_mmio_rd32(ext->va_peri_iom, O1_PERI_IOM_I2C9_SCL);
+        if ((v & 7U) != 1U) o1b_mmio_wr32(ext->va_peri_iom, O1_PERI_IOM_I2C9_SCL, (v & ~7U) | 1U);
+    }
+    if (o1batt_prj060_offset_allowed(O1_PERI_IOM_I2C9_SDA)) {
+        uint32_t v = o1b_mmio_rd32(ext->va_peri_iom, O1_PERI_IOM_I2C9_SDA);
+        if ((v & 7U) != 1U) o1b_mmio_wr32(ext->va_peri_iom, O1_PERI_IOM_I2C9_SDA, (v & ~7U) | 1U);
+    }
+}
+
+/* Wake SC8585 Master (I2C20@0x6E) + optional Slave (I2C9@0x6F), configure verified 14V USB_OVP /
+ * 12V BUS_OVP (2:1) / OVPGATE_EN with STRICT CHG_EN=0, and verify readback.
+ * Returns 1 ONLY when Master readback proves 14V OVP + OVPGATE_EN active and CHG_EN==0! */
+static int o1b_violin_ensure_sc8585_ovp14_and_gate(O1BATT_DEV_EXT *ext, int allow_write) {
+    uint8_t dev_id = 0U, uovp = 0U, bovp = 0U, ctrl1 = 0U, ovp_stat = 0U;
+    uint32_t saved_err;
+    int rc, master_ok = 0;
+
+    if (!ext || ext->board_id != O1BATT_BOARD_VIOLIN || !ext->va_i2c20) return 0;
+
+    if (allow_write && ext->va_gpio3 &&
+        (!ext->sc8585_awake || !o1b_gpio_get_bit(ext->va_gpio3, O1_GPIO3_BIT_SC8585_NLPM))) {
+        if (ext->va_peri_iom && o1batt_prj060_offset_allowed(O1_PERI_IOM_GPIO107)) {
+            uint32_t v = o1b_mmio_rd32(ext->va_peri_iom, O1_PERI_IOM_GPIO107);
+            if ((v & 7U) != 0U) o1b_mmio_wr32(ext->va_peri_iom, O1_PERI_IOM_GPIO107, (v & ~7U));
+        }
+        if (ext->va_peri_iom && o1batt_prj060_offset_allowed(O1_PERI_IOM_GPIO119)) {
+            uint32_t v = o1b_mmio_rd32(ext->va_peri_iom, O1_PERI_IOM_GPIO119);
+            if ((v & 7U) != 0U) o1b_mmio_wr32(ext->va_peri_iom, O1_PERI_IOM_GPIO119, (v & ~7U));
+        }
+        o1b_gpio_set_bit(ext->va_gpio3, O1_GPIO3_BIT_SC8585_NLPM, 1);
+        if (ext->va_gpio4) o1b_gpio_set_bit(ext->va_gpio4, O1_GPIO4_BIT_SC8585_SL_NLPM, 1);
+        ext->sc8585_awake = 1U;
+        o1b_sleep_ms(ext, 5U);
+    }
+
+    saved_err = ext->bus_i2c20.error_count;
+    rc = o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_DEV_ID, &dev_id);
+    if (rc != O1BATT_I2C_OK || dev_id != SC8585_DEV_ID_EXPECTED) {
+        ext->bus_i2c20.error_count = saved_err;
+        ext->sc8585_dev_id = dev_id;
+        return 0;
+    }
+
+    (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_USB_OVP,      &uovp);
+    (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_BUS_OUT_OVP,  &bovp);
+    (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_CTRL1,        &ctrl1);
+    (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_OVPGATE_STAT, &ovp_stat);
+
+    if (allow_write &&
+        (((uovp & 0x0FU) != SC8585_OVP_14V_VAL) ||
+         ((bovp & 0x3FU) != SC8585_BUS_OUT_OVP_2_1_VAL) ||
+         ((ctrl1 & 0xB8U) != SC8585_CTRL1_OVPGATE_ONLY) ||
+         ((ovp_stat & 0x80U) == 0U))) {
+        uint8_t next_ctrl1 = o1batt_sc8585_encode_ovpgate_only(ctrl1);
+        (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_USB_OVP,     SC8585_OVP_14V_VAL,         &ext->diag.forbidden_reg_blocked);
+        (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_WPC_OVP,     SC8585_WPC_OVP_21V_VAL,     &ext->diag.forbidden_reg_blocked);
+        (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_BUS_OUT_OVP, SC8585_BUS_OUT_OVP_2_1_VAL, &ext->diag.forbidden_reg_blocked);
+        (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_MODE,        SC8585_MODE_2TO1_VAL,       &ext->diag.forbidden_reg_blocked);
+        (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_CTRL1,       next_ctrl1,                 &ext->diag.forbidden_reg_blocked);
+        o1b_sleep_ms(ext, 15U);
+
+        (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_USB_OVP,      &uovp);
+        (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_BUS_OUT_OVP,  &bovp);
+        (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_CTRL1,        &ctrl1);
+        (void)o1batt_i2c_read_u8(&ext->bus_i2c20, SC8585_MASTER_ADDR, SC8585_REG_OVPGATE_STAT, &ovp_stat);
+
+        /* Also align Slave SC8585 @ I2C9:0x6F OVP regs (strictly CHG_EN=0) when present */
+        if (ext->va_i2c9) {
+            uint8_t sl_id = 0U, sl_ctrl1 = 0U;
+            uint32_t sl_err = ext->bus_i2c9.error_count;
+            if (o1batt_i2c_read_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_DEV_ID, &sl_id) == O1BATT_I2C_OK &&
+                sl_id == SC8585_DEV_ID_EXPECTED) {
+                (void)o1batt_i2c_read_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_CTRL1, &sl_ctrl1);
+                (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_USB_OVP,     SC8585_OVP_14V_VAL,         &ext->diag.forbidden_reg_blocked);
+                (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_WPC_OVP,     SC8585_WPC_OVP_21V_VAL,     &ext->diag.forbidden_reg_blocked);
+                (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_BUS_OUT_OVP, SC8585_BUS_OUT_OVP_2_1_VAL, &ext->diag.forbidden_reg_blocked);
+                (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_MODE,        SC8585_MODE_2TO1_VAL,       &ext->diag.forbidden_reg_blocked);
+                (void)o1batt_sc8585_safe_write_addr_u8(&ext->bus_i2c9, SC8585_SLAVE_ADDR, SC8585_REG_CTRL1,       o1batt_sc8585_encode_ovpgate_only(sl_ctrl1), &ext->diag.forbidden_reg_blocked);
+            } else {
+                ext->bus_i2c9.error_count = sl_err;
+            }
+        }
+    }
+
+    ext->sc8585_dev_id       = dev_id;
+    ext->sc8585_usb_ovp      = uovp;
+    ext->sc8585_bus_out_ovp  = bovp;
+    ext->sc8585_ctrl1        = ctrl1;
+    ext->sc8585_ovpgate_stat = ovp_stat;
+
+    master_ok = (((uovp & 0x0FU) == SC8585_OVP_14V_VAL) &&
+                 ((bovp & 0x3FU) == SC8585_BUS_OUT_OVP_2_1_VAL) &&
+                 ((ctrl1 & 0xB8U) == SC8585_CTRL1_OVPGATE_ONLY) &&
+                 ((ovp_stat & 0x80U) != 0U)) ? 1 : 0;
+    return master_ok;
+}
+
+/* Polite 1-shot USB-PD Sink negotiation (with strict SC6601A + SC8585 14V OVP interlock!)
+ * Releases O1I2c6Sync between 20ms polls so coexisting I2C6 clients are never starved.
+ * Allows up to 3 polite attempts across poll ticks if charger SOURCE_CAP reply is delayed. */
+static void o1b_log_pd_neg(
+    uint8_t rb04, int sc_ok, int cp_ok, uint32_t ovp14, int got_caps, uint8_t ndo,
+    uint32_t mv, uint32_t ma, int rdy
+) {
+    char buf[220];
+    size_t p = 0U;
+    p += o1b_fmt_str(buf + p, "[o1batt] pd_neg sc04=0x"); p += o1b_fmt_hex8(buf + p, rb04);
+    p += o1b_fmt_str(buf + p, " sc_ok="); p += o1b_fmt_u32(buf + p, sc_ok ? 1U : 0U);
+    p += o1b_fmt_str(buf + p, " cp_ok="); p += o1b_fmt_u32(buf + p, cp_ok ? 1U : 0U);
+    p += o1b_fmt_str(buf + p, " ovp14="); p += o1b_fmt_u32(buf + p, ovp14);
+    p += o1b_fmt_str(buf + p, " caps=");  p += o1b_fmt_u32(buf + p, got_caps ? 1U : 0U);
+    p += o1b_fmt_str(buf + p, " ndo=");   p += o1b_fmt_u32(buf + p, ndo);
+    p += o1b_fmt_str(buf + p, " sel=");   p += o1b_fmt_u32(buf + p, mv);
+    p += o1b_fmt_str(buf + p, "mV/");     p += o1b_fmt_u32(buf + p, ma);
+    p += o1b_fmt_str(buf + p, "mA rdy="); p += o1b_fmt_u32(buf + p, rdy ? 1U : 0U);
+    buf[p++] = '\r'; buf[p++] = '\n';
+    o1b_log_line(buf, p);
+}
+
+static void o1b_log_pd_trace(
+    uint16_t cap_hdr, const uint32_t *pdos, uint8_t ndo,
+    uint32_t rdo, uint16_t tx_al, uint32_t rx_types, uint16_t vac_raw, uint16_t vbus_raw
+) {
+    char buf[280];
+    size_t p = 0U;
+    uint8_t i;
+    p += o1b_fmt_str(buf + p, "[o1batt] pd_wire chdr=0x");
+    p += o1b_fmt_hex8(buf + p, (uint8_t)(cap_hdr >> 8));
+    p += o1b_fmt_hex8(buf + p, (uint8_t)(cap_hdr & 0xFFU));
+    p += o1b_fmt_str(buf + p, " rdo=0x"); p += o1b_fmt_hex32(buf + p, rdo);
+    p += o1b_fmt_str(buf + p, " txal=0x");
+    p += o1b_fmt_hex8(buf + p, (uint8_t)(tx_al >> 8));
+    p += o1b_fmt_hex8(buf + p, (uint8_t)(tx_al & 0xFFU));
+    p += o1b_fmt_str(buf + p, " rx=0x"); p += o1b_fmt_hex32(buf + p, rx_types);
+    p += o1b_fmt_str(buf + p, " vac="); p += o1b_fmt_u32(buf + p, (uint32_t)vac_raw * 5U);
+    p += o1b_fmt_str(buf + p, " vbus="); p += o1b_fmt_u32(buf + p, ((uint32_t)vbus_raw * 3750U) / 1000U);
+    p += o1b_fmt_str(buf + p, " pdos=");
+    for (i = 0U; i < ndo && i < 5U; i++) {
+        if (i) buf[p++] = ',';
+        p += o1b_fmt_hex32(buf + p, pdos[i]);
+    }
+    buf[p++] = '\r'; buf[p++] = '\n';
+    o1b_log_line(buf, p);
+}
+
+static int o1b_violin_negotiate_pd_sink(O1BATT_DEV_EXT *ext) {
+    uint8_t rb_sc04 = 0U;
+    int sc_ovp_ok = 0, cp_ovp_ok = 0;
+    uint32_t pdos[7];
+    uint16_t cap_hdr = 0U;
+    uint8_t ndo = 0U;
+    int got_caps = 0;
+    uint32_t iter;
+
+    if (!ext || ext->board_id != O1BATT_BOARD_VIOLIN || !ext->pd_active_control) return 0;
+
+    ext->pd_negotiation_attempted++;
+
+    /* Step 1: Verify BOTH SC6601A (0x04==0x43) AND SC8585 Master (0x03/0x05/0x0B/0x0F) 14V OVP interlock! */
+    if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+        sc_ovp_ok = (o1batt_sc6601_set_ovp14_verified(
+            &ext->bus_i2c6, &rb_sc04, &ext->diag.forbidden_reg_blocked
+        ) == O1BATT_I2C_OK) ? 1 : 0;
+        o1b_unlock_sync_event(ext->ev_i2c6_sync);
+    }
+    cp_ovp_ok = o1b_violin_ensure_sc8585_ovp14_and_gate(ext, 1);
+
+    ext->ovp14_verified = (sc_ovp_ok && cp_ovp_ok) ? 1U : 0U;
+    if (ext->ovp14_verified) {
+        ext->pd_state.flags |= O1BATT_PD_FLAG_OVP14_VERIFIED;
+    } else {
+        ext->pd_state.flags &= ~O1BATT_PD_FLAG_OVP14_VERIFIED;
+    }
+
+    /* Step 2: Check pending SOURCE_CAP or send polite 1-shot Get_Source_Cap (0x07) */
+    if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+        uint16_t alert = 0U;
+        uint8_t clr[2];
+        if ((ext->pd_state.flags & O1BATT_PD_FLAG_DP_PRESERVED) == 0U) {
+            ext->pd_state.power_role = O1BATT_PD_PR_SINK;
+            ext->pd_state.data_role  = O1BATT_PD_DR_UFP;
+            (void)o1batt_i2c_write_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_TCPC_CTRL, (uint8_t)(ext->pd_state.orientation & 1U));
+            (void)o1batt_pd_set_msg_header(&ext->bus_i2c6, O1BATT_PD_PR_SINK, O1BATT_PD_DR_UFP);
+            (void)o1batt_i2c_write_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_RX_DETECT, 0x21U);
+        }
+
+        if (o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, &alert) == O1BATT_I2C_OK &&
+            (alert & TCPC_ALERT_RX_STATUS) != 0U) {
+            uint16_t hdr = 0U;
+            if (o1batt_pd_read_rx_msg(&ext->bus_i2c6, &hdr, pdos, &ndo) == O1BATT_I2C_OK &&
+                ndo > 0U && (hdr & 0x1FU) == PD_DATA_SOURCE_CAP) {
+                cap_hdr = hdr;
+                got_caps = 1;
+            }
+        }
+        if (!got_caps) {
+            uint16_t tx_clr = TCPC_ALERT_TX_FAILED | TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_TX_SUCCESS;
+            clr[0] = (uint8_t)(tx_clr & 0xFFU);
+            clr[1] = (uint8_t)((tx_clr >> 8) & 0xFFU);
+            (void)o1batt_i2c_write_block(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, clr, 2U);
+            (void)o1batt_pd_send_msg(&ext->bus_i2c6, &ext->pd_state, PD_CTRL_GET_SOURCE_CAP, NULL, 0U);
+        }
+        o1b_unlock_sync_event(ext->ev_i2c6_sync);
+    }
+
+    /* Step 3: Poll up to 600ms (30 x 20ms) for SOURCE_CAP */
+    for (iter = 0U; !got_caps && iter < 30U; iter++) {
+        o1b_sleep_ms(ext, 20U);
+        if (o1b_lock_sync_event(ext->ev_i2c6_sync, 500U, &ext->diag.i2c6_lock_timeouts)) {
+            uint16_t alert = 0U;
+            if (o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, &alert) == O1BATT_I2C_OK) {
+                uint16_t tx_bits = alert & (TCPC_ALERT_TX_FAILED | TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_TX_SUCCESS);
+                if (tx_bits != 0U) {
+                    uint8_t clr[2] = { (uint8_t)(tx_bits & 0xFFU), (uint8_t)((tx_bits >> 8) & 0xFFU) };
+                    (void)o1batt_i2c_write_block(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, clr, 2U);
+                }
+                if ((alert & TCPC_ALERT_RX_STATUS) != 0U) {
+                    uint16_t hdr = 0U;
+                    if (o1batt_pd_read_rx_msg(&ext->bus_i2c6, &hdr, pdos, &ndo) == O1BATT_I2C_OK &&
+                        ndo > 0U && (hdr & 0x1FU) == PD_DATA_SOURCE_CAP) {
+                        cap_hdr = hdr;
+                        got_caps = 1;
+                    }
+                }
+            }
+            o1b_unlock_sync_event(ext->ev_i2c6_sync);
+        }
+    }
+
+    if (!got_caps) {
+        o1b_log_pd_neg(rb_sc04, sc_ovp_ok, cp_ovp_ok, ext->ovp14_verified, 0, 0U, 0U, 0U, 0);
+        return 0;
+    }
+
+    /* Step 4: Select safe RDO (9V ONLY if ovp14_verified==1, strictly <=9500mV; else <=5500mV) */
+    {
+        uint32_t rdo = 0U, sel_mv = 0U, sel_ma = 0U;
+        uint16_t tx_seen = 0U, vac_raw = 0U, vbus_raw = 0U;
+        uint32_t rx_hist = 0U;
+        int sent_req = 0, got_ps_rdy = 0;
+
+        if (o1batt_pd_select_safe_rdo_ex(
+                pdos, ndo, ext->pd_state.max_sink_ma, ext->ovp14_verified, &rdo, &sel_mv, &sel_ma
+            ) != 0) {
+            o1b_log_pd_neg(rb_sc04, sc_ovp_ok, cp_ovp_ok, ext->ovp14_verified, 1, ndo, 0U, 0U, 0);
+            return 0;
+        }
+        /* Double-check hard voltage ceiling before touching the wire */
+        if (sel_mv > (ext->ovp14_verified ? O1BATT_MAX_SAFE_PDO_9V_MV : O1BATT_MAX_SAFE_PDO_MV)) {
+            return 0;
+        }
+
+        if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+            uint16_t tx_clr = TCPC_ALERT_TX_FAILED | TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_TX_SUCCESS;
+            uint8_t clr[2] = { (uint8_t)(tx_clr & 0xFFU), (uint8_t)((tx_clr >> 8) & 0xFFU) };
+            (void)o1batt_i2c_write_block(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, clr, 2U);
+            if (o1batt_pd_send_msg(&ext->bus_i2c6, &ext->pd_state, PD_DATA_REQUEST, &rdo, 1U) == O1BATT_I2C_OK) {
+                sent_req = 1;
+            }
+            o1b_unlock_sync_event(ext->ev_i2c6_sync);
+        }
+        if (!sent_req) {
+            o1b_log_pd_neg(rb_sc04, sc_ovp_ok, cp_ovp_ok, ext->ovp14_verified, 1, ndo, sel_mv, sel_ma, 0);
+            return 0;
+        }
+
+        /* Step 5: Poll up to 800ms (40 x 20ms) for ACCEPT + PS_RDY */
+        for (iter = 0U; !got_ps_rdy && iter < 40U; iter++) {
+            o1b_sleep_ms(ext, 20U);
+            if (o1b_lock_sync_event(ext->ev_i2c6_sync, 500U, &ext->diag.i2c6_lock_timeouts)) {
+                uint16_t alert = 0U;
+                if (o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, &alert) == O1BATT_I2C_OK) {
+                    uint16_t tx_bits = alert & (TCPC_ALERT_TX_FAILED | TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_RX_HARD_RESET);
+                    if (tx_bits != 0U) {
+                        uint8_t clr[2] = { (uint8_t)(tx_bits & 0xFFU), (uint8_t)((tx_bits >> 8) & 0xFFU) };
+                        tx_seen |= tx_bits;
+                        (void)o1batt_i2c_write_block(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ALERT, clr, 2U);
+                    }
+                    if ((alert & TCPC_ALERT_RX_STATUS) != 0U) {
+                        uint16_t hdr = 0U;
+                        uint32_t dummy[7];
+                        uint8_t  d_ndo = 0U;
+                        if (o1batt_pd_read_rx_msg(&ext->bus_i2c6, &hdr, dummy, &d_ndo) == O1BATT_I2C_OK) {
+                            uint8_t mtype = (uint8_t)(hdr & 0x1FU);
+                            rx_hist = (rx_hist << 8) | (uint32_t)((d_ndo << 5) | mtype);
+                            if (d_ndo == 0U && mtype == PD_CTRL_PS_RDY) {
+                                got_ps_rdy = 1;
+                            } else if (d_ndo == 0U && mtype == PD_CTRL_REJECT) {
+                                o1b_unlock_sync_event(ext->ev_i2c6_sync);
+                                ext->pd_negotiation_attempted = 3U;
+                                o1b_log_pd_neg(rb_sc04, sc_ovp_ok, cp_ovp_ok, ext->ovp14_verified, 1, ndo, sel_mv, sel_ma, 0);
+                                o1b_log_pd_trace(cap_hdr, pdos, ndo, rdo, tx_seen, rx_hist, 0U, 0U);
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                o1b_unlock_sync_event(ext->ev_i2c6_sync);
+            }
+        }
+
+        if (sel_mv >= 8500U) {
+            o1b_sleep_ms(ext, 250U); /* Allow VBUS ramp to settle before buck VINDPM/ADC read */
+        }
+        if (o1b_lock_sync_event(ext->ev_i2c6_sync, 500U, &ext->diag.i2c6_lock_timeouts)) {
+            (void)o1batt_i2c_read_be16(&ext->bus_i2c6, SC6601A_ADDR, SC6601A_REG_VAC_ADC,  &vac_raw);
+            (void)o1batt_i2c_read_be16(&ext->bus_i2c6, SC6601A_ADDR, SC6601A_REG_VBUS_ADC, &vbus_raw);
+            o1b_unlock_sync_event(ext->ev_i2c6_sync);
+        }
+
+        ext->pd_state.contract_mv = sel_mv;
+        ext->pd_state.contract_ma = sel_ma;
+        if (got_ps_rdy) {
+            ext->pd_state.flags |= O1BATT_PD_FLAG_CONTRACT_ACTIVE;
+            ext->pd_negotiation_attempted = 3U; /* Settled — no further retries until detach */
+        }
+        o1b_log_pd_neg(rb_sc04, sc_ovp_ok, cp_ovp_ok, ext->ovp14_verified, 1, ndo, sel_mv, sel_ma, got_ps_rdy);
+        o1b_log_pd_trace(cap_hdr, pdos, ndo, rdo, tx_seen, rx_hist, vac_raw, vbus_raw);
+        return 1;
     }
 }
 
@@ -723,6 +1096,8 @@ static void o1b_unmap_mmio(O1BATT_DEV_EXT *ext) {
     if (ext->va_spmi)      { MmUnmapIoSpace(ext->va_spmi,      0x1000U); ext->va_spmi      = NULL; }
     if (ext->va_gpio7)     { MmUnmapIoSpace(ext->va_gpio7,     0x80U);   ext->va_gpio7     = NULL; }
     if (ext->va_gpio6)     { MmUnmapIoSpace(ext->va_gpio6,     0x80U);   ext->va_gpio6     = NULL; }
+    if (ext->va_gpio4)     { MmUnmapIoSpace(ext->va_gpio4,     0x80U);   ext->va_gpio4     = NULL; }
+    if (ext->va_gpio3)     { MmUnmapIoSpace(ext->va_gpio3,     0x80U);   ext->va_gpio3     = NULL; }
     if (ext->va_i2c20)     { MmUnmapIoSpace(ext->va_i2c20,     0x1000U); ext->va_i2c20     = NULL; }
     if (ext->va_i2c9)      { MmUnmapIoSpace(ext->va_i2c9,      0x1000U); ext->va_i2c9      = NULL; }
     if (ext->va_i2c6)      { MmUnmapIoSpace(ext->va_i2c6,      0x1000U); ext->va_i2c6      = NULL; }
@@ -739,6 +1114,8 @@ static NTSTATUS o1b_map_mmio(O1BATT_DEV_EXT *ext) {
     ext->va_i2c6      = MmMapIoSpace(O1_I2C6_PA,      0x1000U, 0);
     ext->va_i2c9      = MmMapIoSpace(O1_I2C9_PA,      0x1000U, 0);
     ext->va_i2c20     = MmMapIoSpace(O1_I2C20_PA,     0x1000U, 0);
+    ext->va_gpio3     = MmMapIoSpace(O1_GPIO3_PA,     0x80U,   0);
+    ext->va_gpio4     = MmMapIoSpace(O1_GPIO4_PA,     0x80U,   0);
     ext->va_gpio6     = MmMapIoSpace(O1_GPIO6_PA,     0x80U,   0);
     ext->va_gpio7     = MmMapIoSpace(O1_GPIO7_PA,     0x80U,   0);
     ext->va_spmi      = MmMapIoSpace(O1_SPMI_PA,      0x1000U, 0);
@@ -773,6 +1150,10 @@ static NTSTATUS o1b_map_mmio(O1BATT_DEV_EXT *ext) {
     ext->bus_i2c6.poll_limit  = 4000U;
 
     (void)o1batt_i2c_ensure_clocks(&ext->bus_i2c20);
+    if (ext->board_id != O1BATT_BOARD_JINGHU && ext->va_i2c9) {
+        o1b_configure_ns_pinmux_i2c9(ext);
+        (void)o1batt_i2c_ensure_clocks(&ext->bus_i2c9);
+    }
     if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
         o1b_configure_ns_pinmux_i2c6(ext);
         (void)o1batt_i2c_ensure_clocks(&ext->bus_i2c6);
@@ -796,18 +1177,30 @@ static NTSTATUS o1b_map_mmio(O1BATT_DEV_EXT *ext) {
  * ========================================================================= */
 
 static void o1b_apply_hw_policy_locked_i2c6(
-    O1BATT_DEV_EXT *ext, const O1BATT_POLICY_RESULT *pol, uint32_t *hw_rc_out
+    O1BATT_DEV_EXT *ext, const O1BATT_POLICY_RESULT *pol, uint32_t vbus_mv, uint32_t *hw_rc_out
 ) {
     int rc = 0, rc2 = 0, rc3 = 0;
-    uint8_t icl_code  = o1batt_sc6601_encode_icl(pol->icl_ma);
-    uint8_t ichg_code = o1batt_sc6601_encode_ichg(pol->ichg_ma);
-    uint8_t en_bit    = pol->chg_en ? 1U : 0U;
+    uint32_t eff_icl = pol->icl_ma;
+    /* Only raise VINDPM to 8.2V when LIVE VBUS_ADC actually measures >= 7.5V (never choke 5V!) */
+    uint32_t use_9v  = (vbus_mv >= 7500U) ? 1U : 0U;
+    uint8_t  vindpm_idx = o1batt_sc6601_encode_vindpm_idx(use_9v ? 8200U : 4600U);
+    uint8_t  icl_code, ichg_code, en_bit;
 
-    rc  = o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_IINDPM,   0x3FU, icl_code,  &ext->diag.forbidden_reg_blocked);
-    rc2 = o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_ICHG,     0x7FU, ichg_code, &ext->diag.forbidden_reg_blocked);
-    rc3 = o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_CHG_CTRL, 0x01U, en_bit,    &ext->diag.forbidden_reg_blocked);
+    if (ext->pd_state.contract_ma >= 500U && ext->pd_state.contract_ma < eff_icl) {
+        eff_icl = ext->pd_state.contract_ma;
+    }
+    icl_code  = o1batt_sc6601_encode_icl(eff_icl);
+    ichg_code = o1batt_sc6601_encode_ichg(pol->ichg_ma);
+    en_bit    = pol->chg_en ? 1U : 0U;
+
+    /* Disable ICO (0x35[6]=0) & match VINDPM (0x33[4:0]) to 8.2V (9V PD) or 4.6V (5V) */
+    (void)o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_ICO_CTRL, 0x40U, 0x00U,      &ext->diag.forbidden_reg_blocked);
+    (void)o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_VINDPM,   0x1FU, vindpm_idx, &ext->diag.forbidden_reg_blocked);
+    rc  = o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_IINDPM,   0x3FU, icl_code,   &ext->diag.forbidden_reg_blocked);
+    rc2 = o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_ICHG,     0x7FU, ichg_code,  &ext->diag.forbidden_reg_blocked);
+    rc3 = o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_CHG_CTRL, 0x01U, en_bit,     &ext->diag.forbidden_reg_blocked);
     /* Kick SC6601A 40s watchdog timer (0x07 bit3) so ICL/ICHG stays raised while charging */
-    (void)o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_WD_CTRL,  0x08U, 0x08U,     &ext->diag.forbidden_reg_blocked);
+    (void)o1batt_sc6601_safe_update_bits(&ext->bus_i2c6, SC6601A_REG_WD_CTRL,  0x08U, 0x08U,      &ext->diag.forbidden_reg_blocked);
     if (hw_rc_out) {
         *hw_rc_out = (rc != 0) ? (uint32_t)(-rc) : ((rc2 != 0) ? (uint32_t)(-rc2) : ((rc3 != 0) ? (uint32_t)(-rc3) : 0U));
     }
@@ -845,41 +1238,133 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
         }
     }
 
-    /* 3. Read SC6601A @ 0x61 + RO snapshot (or explicit active PD) of SC6601A_PD @ 0x62 under O1I2c6Sync */
-    if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
-        (void)o1batt_sc6601_read_sample(&ext->bus_i2c6, &sc);
+    /* 3. Read SC6601A @ 0x61 + SC6601A_PD @ 0x62 under O1I2c6Sync */
+    {
+        int need_reread_sc = 0;
+        int need_ovpgate   = 0;
 
-        if (ext->pd_active_control) {
-            (void)o1batt_pd_step(
-                &ext->bus_i2c6,
-                &ext->pd_state,
-                sc.valid ? sc.vbus_mv : 0U,
-                fg_m.valid ? fg_m.soc_pct : 50U,
-                fg_m.valid ? fg_m.temp_dk : 2982U,
-                o1b_otg_gpio_cb,
-                ext
-            );
-        } else {
-            /* Strict Read-Only TCPC telemetry: NEVER writes SC6601A_PD @ 0x62 or GPIO6/GPIO7 on unplug! */
-            uint16_t vid = 0U, pid = 0U;
-            uint8_t role = 0U, cc = 0U, pwr = 0U, rx_det = 0U;
-            if (o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_VID, &vid) == O1BATT_I2C_OK &&
-                o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_PID, &pid) == O1BATT_I2C_OK) {
-                ext->pd_state.tcpc_vid = vid;
-                ext->pd_state.tcpc_pid = pid;
-                (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL,  &role);
-                (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_CC_STATUS,  &cc);
-                (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_PWR_STATUS, &pwr);
-                (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_RX_DETECT,  &rx_det);
-                ext->pd_state.last_role_ctrl  = role;
-                ext->pd_state.last_cc_status  = cc;
-                ext->pd_state.last_pwr_status = pwr;
-                ext->pd_state.last_rx_detect  = rx_det;
-                ext->pd_state.initialized     = 1U;
+        if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+            (void)o1batt_sc6601_read_sample(&ext->bus_i2c6, &sc);
+
+            if (ext->pd_active_control) {
+                (void)o1batt_pd_step(
+                    &ext->bus_i2c6,
+                    &ext->pd_state,
+                    sc.valid ? sc.vbus_mv : 0U,
+                    fg_m.valid ? fg_m.soc_pct : 50U,
+                    fg_m.valid ? fg_m.temp_dk : 2982U,
+                    o1b_otg_gpio_cb,
+                    ext
+                );
+            } else {
+                /* Strict Read-Only TCPC telemetry: NEVER writes SC6601A_PD @ 0x62 */
+                uint16_t vid = 0U, pid = 0U;
+                uint8_t role = 0U, cc = 0U, pwr = 0U, rx_det = 0U;
+                if (o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_VID, &vid) == O1BATT_I2C_OK &&
+                    o1batt_i2c_read_le16(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_PID, &pid) == O1BATT_I2C_OK) {
+                    ext->pd_state.tcpc_vid = vid;
+                    ext->pd_state.tcpc_pid = pid;
+                    (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_ROLE_CTRL,  &role);
+                    (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_CC_STATUS,  &cc);
+                    (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_PWR_STATUS, &pwr);
+                    (void)o1batt_i2c_read_u8(&ext->bus_i2c6, SC6601A_PD_ADDR, TCPC_REG_RX_DETECT,  &rx_det);
+                    ext->pd_state.last_role_ctrl  = role;
+                    ext->pd_state.last_cc_status  = cc;
+                    ext->pd_state.last_pwr_status = pwr;
+                    ext->pd_state.last_rx_detect  = rx_det;
+                    ext->pd_state.initialized     = 1U;
+                }
+            }
+
+            {
+                uint32_t tcpc_sink_or_vbus = (((ext->pd_state.last_cc_status & 0x10U) != 0U) ||
+                                              ((ext->pd_state.last_pwr_status & 0x04U) != 0U)) ? 1U : 0U;
+                uint32_t charger_present   = (sc.valid && (((sc.hk_stat & 0x03U) == 0x03U) ||
+                                                           ((sc.chg_stat0 & 0x01U) != 0U) ||
+                                                           tcpc_sink_or_vbus)) ? 1U : 0U;
+
+                /* One-shot UEFI OTG GPIO teardown whenever external VBUS or charger Rp is seen */
+                if (tcpc_sink_or_vbus && !ext->uefi_otg_cleared) {
+                    o1b_otg_gpio_cb(ext, ext->board_id, 0);
+                    ext->uefi_otg_cleared   = 1U;
+                    ext->pd_state.reserved0 = 1U;
+                    ext->pd_state.otg_boost_on = 0U;
+                    ext->pd_state.flags &= ~O1BATT_PD_FLAG_OTG_BOOST_ON;
+                }
+
+                /* If charger present and SC6601A ADC_EN (0x0F[7]) is 0, enable ADC (0x10=0x02, 0x0F=0x80) */
+                if (charger_present && ((sc.reg_adc_ctrl & 0x80U) == 0U)) {
+                    (void)o1batt_sc6601_safe_update_bits(
+                        &ext->bus_i2c6, SC6601A_REG_ADC_FN_DIS, 0xFFU, 0x02U, &ext->diag.forbidden_reg_blocked
+                    );
+                    (void)o1batt_sc6601_safe_update_bits(
+                        &ext->bus_i2c6, SC6601A_REG_ADC_CTRL, 0xA0U, 0x80U, &ext->diag.forbidden_reg_blocked
+                    );
+                    need_reread_sc = 1;
+                }
+
+                /* On violin: if TCPC sees charger/VBUS but SC6601A VBUS_GD==0 or VBUS<3800mV,
+                 * clear VAC_PD (0x08[5]=0) and wake/enable SC8585 Master OVPGATE (CHG_EN=0!) */
+                if (ext->board_id == O1BATT_BOARD_VIOLIN && tcpc_sink_or_vbus && sc.valid &&
+                    (((sc.chg_stat0 & 0x01U) == 0U) || (sc.vbus_mv < 3800U))) {
+                    if ((sc.reg_hk_ctrl2 & 0x20U) != 0U) {
+                        (void)o1batt_sc6601_safe_update_bits(
+                            &ext->bus_i2c6, SC6601A_REG_HK_CTRL2, 0x20U, 0x00U, &ext->diag.forbidden_reg_blocked
+                        );
+                        need_reread_sc = 1;
+                    }
+                    need_ovpgate = 1;
+                }
+            }
+
+            o1b_unlock_sync_event(ext->ev_i2c6_sync);
+        }
+
+        /* Violin SC8585 Master @ I2C20:0x6E OVPGATE recovery / 9V PD Sink negotiation (outside I2C6 lock!)
+         * Note: Do NOT block polite 9V Sink negotiation on O1BATT_PD_FLAG_DP_PRESERVED!
+         * DP_PRESERVED only skips destructive TCPC reset/DRP-toggle; hot-restarting o1batt sees its own
+         * RX_DETECT=0x21 as DP_PRESERVED, and polite Get_Source_Cap+Request does not disturb DP Alt Mode. */
+        if (ext->board_id == O1BATT_BOARD_VIOLIN) {
+            uint32_t sink_ready = (((ext->pd_state.last_cc_status & 0x10U) != 0U) &&
+                                   ((ext->pd_state.last_pwr_status & 0x04U) != 0U)) ? 1U : 0U;
+            uint32_t detached   = (((ext->pd_state.flags & O1BATT_PD_FLAG_ATTACHED) == 0U) &&
+                                   ((ext->pd_state.last_pwr_status & 0x04U) == 0U)) ? 1U : 0U;
+
+            if (detached) {
+                if (ext->pd_negotiation_attempted || ext->ovp14_verified) {
+                    ext->pd_negotiation_attempted = 0U;
+                    ext->ovp14_verified           = 0U;
+                    ext->pd_state.flags &= ~O1BATT_PD_FLAG_OVP14_VERIFIED;
+                    if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+                        (void)o1batt_sc6601_safe_update_bits(
+                            &ext->bus_i2c6, SC6601A_REG_VINDPM, 0x1FU,
+                            o1batt_sc6601_encode_vindpm_idx(4600U), &ext->diag.forbidden_reg_blocked
+                        );
+                        o1b_unlock_sync_event(ext->ev_i2c6_sync);
+                    }
+                }
+            } else if (ext->started && sink_ready && ext->pd_negotiation_attempted < 3U) {
+                if (o1b_violin_negotiate_pd_sink(ext)) {
+                    need_reread_sc = 1;
+                }
+            } else if (need_ovpgate) {
+                if (o1b_violin_ensure_sc8585_ovp14_and_gate(ext, 1)) {
+                    need_reread_sc = 1;
+                }
+            } else if (ext->sc8585_awake || ((ext->pd_state.last_pwr_status & 0x04U) != 0U) || (sc.valid && sc.online)) {
+                (void)o1b_violin_ensure_sc8585_ovp14_and_gate(ext, 0);
             }
         }
 
-        /* Evaluate JEITA thermal safety; apply allowlisted ICL/ICHG/CHG_EN/WD_RST ONLY while external VBUS is online */
+        if (need_reread_sc) {
+            o1b_sleep_ms(ext, 25U);
+            if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+                (void)o1batt_sc6601_read_sample(&ext->bus_i2c6, &sc);
+                o1b_unlock_sync_event(ext->ev_i2c6_sync);
+            }
+        }
+
+        /* Evaluate JEITA thermal safety; apply allowlisted VINDPM/ICL/ICHG/CHG_EN/WD_RST while external VBUS is online */
         o1batt_compute_safe_charge_policy(
             ext->charge_profile,
             ext->custom_icl_ma,
@@ -889,21 +1374,17 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
             &pol
         );
         if (sc.valid && sc.online && ext->hw_policy_active) {
-            o1b_apply_hw_policy_locked_i2c6(ext, &pol, NULL);
+            if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
+                o1b_apply_hw_policy_locked_i2c6(ext, &pol, sc.vbus_mv, NULL);
+                o1b_unlock_sync_event(ext->ev_i2c6_sync);
+            }
         } else if (!ext->hw_policy_active) {
             pol.clamp_flags |= O1BATT_CLAMP_READONLY_GUARD;
         }
-
-        o1b_unlock_sync_event(ext->ev_i2c6_sync);
-    } else {
-        o1batt_compute_safe_charge_policy(
-            ext->charge_profile, ext->custom_icl_ma, ext->custom_ichg_ma,
-            fg_m.valid ? fg_m.temp_dk : 2982U, 30, &pol
-        );
     }
 
-    /* 4. SPMI Ch1 CHG_DET fallback ONLY on non-jinghu when SC6601A unavailable (avoids boot SPMI contention) */
-    if (!sc.valid && ext->board_id != O1BATT_BOARD_JINGHU) {
+    /* 4. SPMI Ch1 CHG_DET fallback ONLY on dijun when SC6601A unavailable (avoids boot SPMI contention) */
+    if (!sc.valid && ext->board_id == O1BATT_BOARD_DIJUN) {
         (void)o1b_read_spmi_chg_det(ext, &pmic_chg);
     }
 
@@ -961,6 +1442,26 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
     ext->diag.sc_reg_ichg      = sc.reg_ichg;
     ext->diag.sc_reg_chg_ctrl  = sc.reg_chg_ctrl;
     ext->diag.sc_reg_adc_ctrl  = sc.reg_adc_ctrl;
+    ext->diag.sc_reg_hk_ctrl2  = sc.reg_hk_ctrl2;
+    ext->diag.sc_reg_ovp       = sc.reg_ovp;
+    ext->diag.sc_reg_vindpm    = sc.reg_vindpm;
+    ext->diag.sc_chg_fault     = sc.chg_fault;
+    ext->diag.sc8585_dev_id    = ext->sc8585_dev_id;
+    ext->diag.sc8585_usb_ovp   = ext->sc8585_usb_ovp;
+    ext->diag.sc8585_bus_out_ovp = ext->sc8585_bus_out_ovp;
+    ext->diag.sc8585_ctrl1     = ext->sc8585_ctrl1;
+    ext->diag.sc8585_ovpgate_stat = ext->sc8585_ovpgate_stat;
+    ext->diag.ovp14_verified   = ext->ovp14_verified;
+    {
+        uint16_t gb = 0U;
+        if (o1b_gpio_get_bit(ext->va_gpio6, O1_GPIO6_BIT_OTG_BOOST_EN))  gb |= (1U << 0);
+        if (o1b_gpio_get_bit(ext->va_gpio6, O1_GPIO6_BIT_VBUSP))         gb |= (1U << 1);
+        if (o1b_gpio_get_bit(ext->va_gpio7,
+            (ext->board_id == O1BATT_BOARD_DIJUN) ? O1_GPIO7_BIT_OTG_EN_DIJUN : O1_GPIO7_BIT_OTG_EN_JINGHU)) gb |= (1U << 2);
+        if (o1b_gpio_get_bit(ext->va_gpio3, O1_GPIO3_BIT_SC8585_NLPM))   gb |= (1U << 3);
+        if (o1b_gpio_get_bit(ext->va_gpio4, O1_GPIO4_BIT_SC8585_SL_NLPM)) gb |= (1U << 4);
+        ext->diag.gpio_raw_bits = gb;
+    }
     ext->diag.tcpc_vid         = ext->pd_state.tcpc_vid;
     ext->diag.tcpc_pid         = ext->pd_state.tcpc_pid;
     ext->diag.tcpc_role_ctrl   = ext->pd_state.last_role_ctrl;
@@ -1268,7 +1769,7 @@ static NTSTATUS o1b_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
 
             if (req.apply_to_hw && ext->started) {
                 if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
-                    o1b_apply_hw_policy_locked_i2c6(ext, &pol, &hw_rc);
+                    o1b_apply_hw_policy_locked_i2c6(ext, &pol, ext->status.vbus_mv, &hw_rc);
                     o1b_unlock_sync_event(ext->ev_i2c6_sync);
                 } else {
                     hw_rc = 3U;
@@ -1311,6 +1812,7 @@ static NTSTATUS o1b_dispatch_ioctl(DEVICE_OBJECT *dev, IRP *irp) {
 
             if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1500U, &ext->diag.i2c6_lock_timeouts)) {
                 ext->pd_active_control = 1U;
+                ext->pd_negotiation_attempted = 0U;
                 ext->pd_state.drp_mode = req.drp_mode;
                 if (req.max_sink_ma > 0U) {
                     ext->pd_state.max_sink_ma = (req.max_sink_ma > O1BATT_MAX_SAFE_ICL_MA)
@@ -1456,6 +1958,25 @@ static void o1b_stop_device_resources(O1BATT_DEV_EXT *ext) {
     if (ext->worker_handle) {
         ZwClose(ext->worker_handle);
         ext->worker_handle = NULL;
+    }
+
+    /* Safe power-down: drop negotiated >5.5V PD back to 5V PDO#1 & restore 4.6V VINDPM */
+    if (ext->board_id == O1BATT_BOARD_VIOLIN && ext->pd_state.contract_mv > 5500U && ext->va_i2c6) {
+        uint32_t rdo5v = (1U << 28) | (1U << 25) | (1U << 24) | ((150U & 0x3FFU) << 10) | (150U & 0x3FFU);
+        if (o1b_lock_sync_event(ext->ev_i2c6_sync, 1000U, &ext->diag.i2c6_lock_timeouts)) {
+            (void)o1batt_pd_send_msg(&ext->bus_i2c6, &ext->pd_state, PD_DATA_REQUEST, &rdo5v, 1U);
+            (void)o1batt_sc6601_safe_update_bits(
+                &ext->bus_i2c6, SC6601A_REG_VINDPM, 0x1FU,
+                o1batt_sc6601_encode_vindpm_idx(4600U), &ext->diag.forbidden_reg_blocked
+            );
+            o1b_unlock_sync_event(ext->ev_i2c6_sync);
+        }
+        {
+            uint32_t k;
+            for (k = 0U; k < 150U; k++) KeStallExecutionProcessor(1000U);
+        }
+        ext->pd_state.contract_mv = 5000U;
+        ext->pd_state.contract_ma = 1500U;
     }
 
     /* Safe power-down: disable OTG 5V boost if we enabled it */

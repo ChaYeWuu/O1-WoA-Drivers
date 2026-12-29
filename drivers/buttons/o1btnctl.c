@@ -120,7 +120,10 @@ static const char *pwr_mode_str(uint32_t m) {
 static void print_status(const O1BTN_STATUS_INFO *s) {
     out_str("=== XRING O1 Physical Buttons Status (o1btn.sys) ===\r\n");
     out_str("  ABI Version    : "); out_hex(s->abi_version, 8);
-    out_str("  Target: "); out_str(s->target_id == O1BTN_TARGET_ID_DIJUN ? "dijun (15S Pro)" : "jinghu (Pad 7 Ultra)");
+    out_str("  Target: ");
+    out_str(s->target_id == O1BTN_TARGET_ID_DIJUN  ? "dijun (15S Pro)" :
+            s->target_id == O1BTN_TARGET_ID_VIOLIN ? "violin (Pad 7S Pro)" :
+                                                     "jinghu (Pad 7 Ultra)");
     out_str("\r\n");
     out_str("  SPMI Ch1 Ready : "); out_u64(s->spmi_ready);
     out_str("  O1SpmiFfaSync Mutex: "); out_u64(s->spmi_mutex_ready);

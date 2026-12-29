@@ -29,6 +29,19 @@ static void shim_copy(void *dst, const void *src, O1W_U32 n)
     }
 }
 
+static O1W_BOOL shim_memeq(const void *a, const void *b, O1W_U32 n)
+{
+    const O1W_U8 *pa = (const O1W_U8 *)a;
+    const O1W_U8 *pb = (const O1W_U8 *)b;
+    O1W_U32 i;
+    for (i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) {
+            return O1W_FALSE;
+        }
+    }
+    return O1W_TRUE;
+}
+
 static O1W_U32 shim_rd32(const O1W_U8 *p)
 {
     return (O1W_U32)p[0] | ((O1W_U32)p[1] << 8) | ((O1W_U32)p[2] << 16) | ((O1W_U32)p[3] << 24);
@@ -940,6 +953,7 @@ void o1w_shim_run_task(O1W_SHIM *shim, const O1W_PENDING_TASK *ptask)
 
     case O1W_OID_WDI_TASK_DOT11_RESET: {
         O1W_PORT_STATE *port = find_port(shim, task.port_id);
+        O1W_NDIS_STATUS rst = O1W_NDIS_STATUS_SUCCESS;
         if (port) {
             teardown_peer(shim, port);
             port->key_count = 0U;
@@ -951,8 +965,11 @@ void o1w_shim_run_task(O1W_SHIM *shim, const O1W_PENDING_TASK *ptask)
                 shim_copy(port->mac_addr, task.param_mac, 6U);
             }
         }
+        if (shim->hw_ops && shim->hw_ops->hw_reset) {
+            rst = shim->hw_ops->hw_reset(shim->hw_ctx, task.port_id);
+        }
         len = o1w_tlv_encode_empty_indication(shim->ind_buf, O1W_IND_SCRATCH_SIZE,
-                                              task.port_id, O1W_NDIS_STATUS_SUCCESS, task.tx_id);
+                                              task.port_id, rst, task.tx_id);
         shim_indicate(shim, O1W_IND_WDI_DOT11_RESET_COMPLETE, shim->ind_buf, len);
         break;
     }
@@ -970,14 +987,23 @@ void o1w_shim_run_task(O1W_SHIM *shim, const O1W_PENDING_TASK *ptask)
     }
 
     case O1W_OID_WDI_TASK_CONNECT: {
+        O1W_PORT_STATE *port = find_port(shim, task.port_id);
         if (shim->hw_ops && shim->hw_ops->hw_connect) {
             O1W_NDIS_STATUS st = shim->hw_ops->hw_connect(shim->hw_ctx, task.port_id, task.tx_id, &task.connect);
             if (st != O1W_NDIS_STATUS_PENDING && st != O1W_NDIS_STATUS_SUCCESS) {
+                if (port) {
+                    teardown_peer(shim, port);
+                    port->link_state = O1W_LINK_DISCONNECTED;
+                }
                 len = o1w_tlv_encode_empty_indication(shim->ind_buf, O1W_IND_SCRATCH_SIZE,
                                                       task.port_id, st, task.tx_id);
                 shim_indicate(shim, O1W_IND_WDI_CONNECT_COMPLETE, shim->ind_buf, len);
             }
         } else {
+            if (port) {
+                teardown_peer(shim, port);
+                port->link_state = O1W_LINK_DISCONNECTED;
+            }
             len = o1w_tlv_encode_empty_indication(shim->ind_buf, O1W_IND_SCRATCH_SIZE,
                                                   task.port_id, O1W_NDIS_STATUS_FAILURE, task.tx_id);
             shim_indicate(shim, O1W_IND_WDI_CONNECT_COMPLETE, shim->ind_buf, len);
@@ -1091,6 +1117,9 @@ void o1w_shim_notify_assoc_complete(O1W_SHIM *shim, O1W_WDI_PORT_ID port_id,
      */
     if (desc->assoc_status == O1W_ASSOC_STATUS_SUCCESS && port) {
         O1W_WDI_MAC_ADDRESS peer_mac;
+        if (port->peer_created && !shim_memeq(port->connected_bssid, desc->bssid, 6U)) {
+            teardown_peer(shim, port);
+        }
         shim_copy(peer_mac.Address, desc->bssid, 6U);
         shim_copy(port->connected_bssid, desc->bssid, 6U);
         port->active_peer_id = 1U;
@@ -1111,6 +1140,7 @@ void o1w_shim_notify_assoc_complete(O1W_SHIM *shim, O1W_WDI_PORT_ID port_id,
         conn_st = O1W_NDIS_STATUS_SUCCESS;
     } else {
         if (port) {
+            teardown_peer(shim, port);
             port->link_state = O1W_LINK_DISCONNECTED;
         }
         conn_st = O1W_NDIS_STATUS_FAILURE;
@@ -1202,7 +1232,9 @@ O1W_BOOL o1w_shim_is_frame_exempt(const O1W_PORT_STATE *port,
         for (i = 0; i < port->exemptions.count; i++) {
             if (port->exemptions.entries[i].ethertype_be == et_be ||
                 port->exemptions.entries[i].ethertype_be == txm->Ethertype) {
-                if (port->exemptions.entries[i].action == O1W_WDI_EXEMPT_ALWAYS) {
+                if (port->exemptions.entries[i].action == O1W_WDI_EXEMPT_ALWAYS ||
+                    (port->exemptions.entries[i].action == O1W_WDI_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE &&
+                     port->link_state != O1W_LINK_AUTHORIZED)) {
                     return O1W_TRUE;
                 }
             }
@@ -1248,6 +1280,7 @@ static void tal_tx_data_send(O1W_TAL_TXRX_HANDLE ctx, O1W_WDI_PORT_ID port_id,
     O1W_NET_BUFFER_LIST *cur;
     O1W_PORT_STATE *port;
     O1W_U8 max_frames;
+    O1W_U32 total_dequeued = 0U;
 
     (void)num_active_frames; (void)robustness;
     if (!s || !s->datapath_ready || !s->data_api.TxDequeueIndication) {
@@ -1256,47 +1289,55 @@ static void tal_tx_data_send(O1W_TAL_TXRX_HANDLE ctx, O1W_WDI_PORT_ID port_id,
     port = find_port(s, port_id);
     max_frames = (num_queue_frames > 0U && num_queue_frames < 32U) ? (O1W_U8)num_queue_frames : 32U;
 
-    s->data_api.TxDequeueIndication(
-        s->ndis_datapath_handle, O1W_WDI_QUANTUM_INVALID, max_frames,
-        O1W_WDI_TX_CREDIT_INVALID, &head);
-
-    cur = head;
-    while (cur) {
-        O1W_NET_BUFFER_LIST *next = cur->Next;
-        O1W_WDI_FRAME_METADATA *fm = o1w_nbl_get_meta(cur);
-        O1W_BOOL exempt = O1W_FALSE;
-        O1W_U16 ethertype = 0U;
-        O1W_WDI_FRAME_ID frame_id = 0U;
-        O1W_BOOL need_send_comp = O1W_FALSE;
-        O1W_WDI_TX_FRAME_STATUS tx_st = O1W_WdiTxFrameStatus_Ok;
-
-        cur->Next = (O1W_NET_BUFFER_LIST *)0;
-        if (fm) {
-            exempt = o1w_shim_is_frame_exempt(port, &fm->u.txMetaData);
-            ethertype = fm->u.txMetaData.Ethertype;
-            frame_id = fm->FrameID;
-            need_send_comp = fm->u.txMetaData.bTxCompleteRequired;
+    while (total_dequeued < 256U) {
+        head = (O1W_NET_BUFFER_LIST *)0;
+        s->data_api.TxDequeueIndication(
+            s->ndis_datapath_handle, O1W_WDI_QUANTUM_INVALID, max_frames,
+            O1W_WDI_TX_CREDIT_INVALID, &head);
+        if (!head) {
+            break;
         }
-        s->stat_tx_frames++;
-        if (exempt) {
-            s->stat_tx_exempt_frames++;
-        }
-        if (s->hw_ops && s->hw_ops->hw_tx_8023_nbl) {
-            O1W_NDIS_STATUS hst = s->hw_ops->hw_tx_8023_nbl(
-                s->hw_ctx, port_id, peer_id, ex_tid, cur, exempt, ethertype, frame_id);
-            if (hst != O1W_NDIS_STATUS_SUCCESS) {
-                tx_st = O1W_WdiTxFrameStatus_TransferFailed;
+
+        cur = head;
+        while (cur) {
+            O1W_NET_BUFFER_LIST *next = cur->Next;
+            O1W_WDI_FRAME_METADATA *fm = o1w_nbl_get_meta(cur);
+            O1W_BOOL exempt = O1W_FALSE;
+            O1W_U16 ethertype = 0U;
+            O1W_WDI_FRAME_ID frame_id = 0U;
+            O1W_BOOL need_send_comp = O1W_FALSE;
+            O1W_WDI_TX_FRAME_STATUS tx_st = O1W_WdiTxFrameStatus_Ok;
+
+            cur->Next = (O1W_NET_BUFFER_LIST *)0;
+            if (fm) {
+                exempt = o1w_shim_is_frame_exempt(port, &fm->u.txMetaData);
+                ethertype = fm->u.txMetaData.Ethertype;
+                frame_id = fm->FrameID;
+                need_send_comp = fm->u.txMetaData.bTxCompleteRequired;
             }
+            s->stat_tx_frames++;
+            total_dequeued++;
+            if (exempt) {
+                s->stat_tx_exempt_frames++;
+            }
+            if (s->hw_ops && s->hw_ops->hw_tx_8023_nbl) {
+                O1W_NDIS_STATUS hst = s->hw_ops->hw_tx_8023_nbl(
+                    s->hw_ctx, port_id, peer_id, ex_tid, cur, exempt, ethertype, frame_id);
+                if (hst != O1W_NDIS_STATUS_SUCCESS) {
+                    tx_st = O1W_WdiTxFrameStatus_TransferFailed;
+                }
+            }
+            if (s->data_api.TxTransferCompleteIndication) {
+                s->data_api.TxTransferCompleteIndication(s->ndis_datapath_handle, tx_st, cur);
+            }
+            if (need_send_comp && s->data_api.TxSendCompleteIndication) {
+                O1W_WDI_FRAME_ID fid = frame_id;
+                s->data_api.TxSendCompleteIndication(
+                    s->ndis_datapath_handle, tx_st, 1U, &fid, (O1W_WDI_TX_COMPLETE_DATA *)0);
+            }
+            cur = next;
         }
-        if (s->data_api.TxTransferCompleteIndication) {
-            s->data_api.TxTransferCompleteIndication(s->ndis_datapath_handle, tx_st, cur);
-        }
-        if (need_send_comp && s->data_api.TxSendCompleteIndication) {
-            O1W_WDI_FRAME_ID fid = frame_id;
-            s->data_api.TxSendCompleteIndication(
-                s->ndis_datapath_handle, tx_st, 1U, &fid, (O1W_WDI_TX_COMPLETE_DATA *)0);
-        }
-        cur = next;
+        max_frames = 32U;
     }
 }
 
@@ -1681,5 +1722,13 @@ O1W_NDIS_STATUS o1w_shim_rx_deliver_nbl(
     shim->data_api.RxInorderDataIndication(
         shim->ndis_datapath_handle, O1W_WDI_RX_INDICATION_PASSIVE,
         peer_id, ex_tid, (void *)0, &st);
-    return st;
+    /*
+     * Once accepted into shim->rx_queue, ownership belongs to the RX queue
+     * (either WdiWiFi already pulled it via RxGetMpdusHandler, or it remains
+     * queued until the next pull/flush). Never return an error that would cause
+     * the caller to double-free an NBL that is still referenced by rx_queue or
+     * already owned by WdiWiFi!
+     */
+    (void)st;
+    return O1W_NDIS_STATUS_SUCCESS;
 }

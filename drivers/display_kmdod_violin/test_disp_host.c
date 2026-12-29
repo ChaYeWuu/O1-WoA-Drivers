@@ -50,7 +50,8 @@ static void test_ktz8866a_11bit_backlight(void)
     uint16_t b0   = o1d_brightness_pct_to_ktz(0);
     uint16_t b50  = o1d_brightness_pct_to_ktz(50);
     uint16_t b100 = o1d_brightness_pct_to_ktz(100);
-    assert(b0 == O1_KTZ_BL_MIN && b0 > 0u);
+    uint16_t exp_min = o1d_millinits_to_ktz(O1_NITS_MIN_MILLI);
+    assert(b0 == exp_min && b0 >= O1_KTZ_BL_MIN && b0 > 0u);
     assert(b100 == O1_KTZ_BL_MAX && b100 == 0x7FFu);
     assert(b50 > b0 && b50 < b100);
 
@@ -63,13 +64,18 @@ static void test_ktz8866a_11bit_backlight(void)
         prev = cur;
     }
 
+    /* Exponential BLED_MAP=0 calibration: 150 nits (~50% Windows slider) should map near 0x600, NOT 0x1C0! */
+    uint16_t bl150 = o1d_millinits_to_ktz(150000u);
+    assert(bl150 >= 0x5E0u && bl150 <= 0x620u);
+
     /* Millinits roundtrip */
-    assert(o1d_millinits_to_ktz(0u) == O1_KTZ_BL_MIN);
-    assert(o1d_millinits_to_ktz(O1_NITS_MIN_MILLI) == O1_KTZ_BL_MIN);
+    assert(o1d_millinits_to_ktz(0u) == exp_min);
+    assert(o1d_millinits_to_ktz(O1_NITS_MIN_MILLI) == exp_min);
     assert(o1d_millinits_to_ktz(O1_NITS_MAX_MILLI) == O1_KTZ_BL_MAX);
-    uint32_t mn = o1d_ktz_to_millinits(0x400u);
+    uint32_t mn = o1d_ktz_to_millinits(0x516u);
+    assert(mn >= 65000u && mn <= 80000u); /* 0x516 boot code is ~73 nits on KTZ exp curve */
     uint16_t rt = o1d_millinits_to_ktz(mn);
-    assert(rt >= 0x3FFu && rt <= 0x401u);
+    assert(rt >= 0x515u && rt <= 0x517u);
 
     /* 11-bit split into KTZ8866A reg 0x04 (LSB[2:0]) and reg 0x05 (MSB[10:3]) */
     uint8_t lsb = 0, msb = 0;
@@ -83,8 +89,8 @@ static void test_ktz8866a_11bit_backlight(void)
     assert(o1d_ktz_decode_11bit(lsb, msb) == O1_KTZ_BL_MIN);
     o1d_ktz_encode_11bit(0xFFFu, &lsb, &msb);
     assert(o1d_ktz_decode_11bit(lsb, msb) == O1_KTZ_BL_MAX);
-    printf("[PASS] KTZ8866A 11-bit [0x%03X..0x%03X] curve, clamp, and 0x04/0x05 split verified (50%%=0x%03X)\n",
-           O1_KTZ_BL_MIN, O1_KTZ_BL_MAX, b50);
+    printf("[PASS] KTZ8866A 11-bit exp-calibrated curve verified (2nit=0x%03X, 150nit=0x%03X, 0x516=%u mNits)\n",
+           exp_min, bl150, mn);
 }
 
 static void test_edid_and_blits(void)

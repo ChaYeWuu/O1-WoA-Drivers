@@ -10,6 +10,7 @@
  */
 
 #include "o1wifi_wdi_shim.h"
+#include "o1wifi_crypto.h"
 
 /* Minimal Win32 kernel32 console imports */
 __declspec(dllimport) void *__stdcall GetStdHandle(uint32_t nStdHandle);
@@ -149,6 +150,7 @@ typedef struct _MOCK_ENV {
     O1W_U32  hw_scan_cnt;
     O1W_U32  hw_connect_cnt;
     O1W_U32  hw_disconnect_cnt;
+    O1W_U32  hw_reset_cnt;
     O1W_U32  hw_set_key_cnt;
     O1W_U32  hw_del_key_cnt;
     O1W_U32  hw_sae_cnt;
@@ -204,12 +206,13 @@ static O1W_NDIS_STATUS m_hw_scan(void *c, O1W_WDI_PORT_ID pid, O1W_U32 tx, const
     g_env.last_scan = *sc;
     return O1W_NDIS_STATUS_PENDING; /* test drives notify_bss_list + notify_scan_complete */
 }
+static O1W_NDIS_STATUS m_hw_connect_fail_mode = O1W_NDIS_STATUS_PENDING;
 static O1W_NDIS_STATUS m_hw_connect(void *c, O1W_WDI_PORT_ID pid, O1W_U32 tx, const O1W_PARSED_CONNECT *co)
 {
     (void)c; (void)pid; (void)tx;
     g_env.hw_connect_cnt++;
     g_env.last_connect = *co;
-    return O1W_NDIS_STATUS_PENDING;
+    return m_hw_connect_fail_mode;
 }
 static O1W_NDIS_STATUS m_hw_disconnect(void *c, O1W_WDI_PORT_ID pid, O1W_U32 tx, const O1W_U8 b[6], O1W_U16 r)
 {
@@ -271,19 +274,41 @@ static void m_hw_indicate(void *c, O1W_NDIS_STATUS code, const void *buf, O1W_U3
     g_env.ind_count++;
 }
 
+static O1W_NDIS_STATUS m_hw_reset(void *c, O1W_WDI_PORT_ID pid)
+{
+    (void)c; (void)pid;
+    g_env.hw_reset_cnt++;
+    return O1W_NDIS_STATUS_SUCCESS;
+}
+
 static const O1W_HW_OPS g_mock_hw_ops = {
     m_hw_open, m_hw_close, m_hw_scan, m_hw_connect, m_hw_disconnect,
     m_hw_set_key, m_hw_del_key, m_hw_set_radio, m_hw_set_power,
     m_hw_set_filter, m_hw_set_mcast, m_hw_set_sae,
-    m_hw_tx_8023, m_hw_rx_return, m_hw_indicate, (void (*)(void *, const char *))0
+    m_hw_tx_8023, m_hw_rx_return, m_hw_indicate, (void (*)(void *, const char *))0,
+    (O1W_U64 (*)(void *))0, (void (*)(void *, O1W_U64))0, m_hw_reset
 };
 
 /* Mock WdiWiFi.sys Data API */
 static void m_data_tx_dequeue(O1W_HANDLE h, O1W_U32 q, O1W_U8 maxf, O1W_U16 cred, O1W_NET_BUFFER_LIST **out)
 {
-    (void)h; (void)q; (void)maxf; (void)cred;
-    *out = g_env.mock_tx_dequeue_head;
-    g_env.mock_tx_dequeue_head = (O1W_NET_BUFFER_LIST *)0;
+    O1W_NET_BUFFER_LIST *head = g_env.mock_tx_dequeue_head;
+    O1W_NET_BUFFER_LIST *cur = head;
+    O1W_U8 n = 0U;
+    (void)h; (void)q; (void)cred;
+    if (!head || maxf == 0U) {
+        *out = (O1W_NET_BUFFER_LIST *)0;
+        return;
+    }
+    while (cur && cur->Next && (O1W_U8)(n + 1U) < maxf) {
+        cur = cur->Next;
+        n++;
+    }
+    g_env.mock_tx_dequeue_head = cur ? cur->Next : (O1W_NET_BUFFER_LIST *)0;
+    if (cur) {
+        cur->Next = (O1W_NET_BUFFER_LIST *)0;
+    }
+    *out = head;
 }
 static void m_data_tx_xfer_comp(O1W_HANDLE h, O1W_U32 st, O1W_NET_BUFFER_LIST *nbl)
 {
@@ -610,13 +635,14 @@ static void suite_4_open_port_reset_lifecycle(void)
     CHECK_EQ(vl, 8U, "PortAttributes == 8B");
     CHECK(t_memeq(v, custom_mac, 6U), "PortAttributes MAC matches");
 
-    /* 3. TASK_DOT11_RESET */
+    /* 3. TASK_DOT11_RESET (verifies Event 4003 L2 Auto-Recovery reaches hw_reset!) */
     g_env.ind_count = 0U;
     o1w_tlv_writer_init(&w, g_oid_buf, sizeof(g_oid_buf));
     o1w_tlv_write_msg_hdr(&w, 0U, 0U, 202U, 0U);
     o1w_tlv_write_u8(&w, O1W_TLV_DOT11_RESET_PARAMETERS, 1U);
     CHECK_EQ(send_wdi_oid(O1W_OID_WDI_TASK_DOT11_RESET, w.pos, 64U, &written, &needed), O1W_NDIS_STATUS_SUCCESS, "DOT11_RESET M3");
     o1w_shim_run_pending_task(&g_env.shim);
+    CHECK_EQ(g_env.hw_reset_cnt, 1U, "DOT11_RESET invoked hw_reset callback");
     CHECK_EQ(g_env.inds[0].code, O1W_IND_WDI_DOT11_RESET_COMPLETE, "Ind == DOT11_RESET_COMPLETE");
 
     /* 4. TASK_DELETE_PORT */
@@ -1094,19 +1120,313 @@ static void suite_10_negative_and_bounds_fuzzing(void)
 
     /* 6. Short OID buffer (< 16B) -> BUFFER_TOO_SHORT */
     CHECK_EQ(send_wdi_oid(O1W_OID_WDI_TASK_OPEN, 8U, 8U, 0, 0), O1W_NDIS_STATUS_BUFFER_TOO_SHORT, "Short OID buf rejected");
+}
 
-    /* 7. Beacon RSN IE group cipher propagation (TKIP=0x02 vs CCMP=0x04) */
+static void suite_11_enterprise_8021x_transition_tkip_gtk(void)
+{
+    /* 1. Real Enterprise 802.1X RSN IE (AKM 00-0F-AC:01 + 00-0F-AC:05, CCMP pairwise, TKIP group, MFPC=1, BIP=06) */
+    static const O1W_U8 rsn_8021x[32] = {
+        0x30U, 30U, 0x01U, 0x00U,
+        0x00U, 0x0FU, 0xACU, 0x02U,             /* Group: TKIP */
+        0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U, /* Pairwise: CCMP */
+        0x02U, 0x00U,
+        0x00U, 0x0FU, 0xACU, 0x01U,             /* AKM 1: 802.1X */
+        0x00U, 0x0FU, 0xACU, 0x05U,             /* AKM 2: 802.1X-SHA256 */
+        0x80U, 0x00U,                           /* RSN Caps: MFPC=1, MFPR=0 */
+        0x00U, 0x00U,                           /* PMKID count = 0 */
+        0x00U, 0x0FU, 0xACU, 0x06U              /* Group Mgmt: BIP-CMAC-128 */
+    };
+    /* 2. WPA2/WPA3-Transition RSN IE (2 AKMs: PSK 02 + SAE 08, MFPC=1, RSN Caps = 0x008C) */
+    static const O1W_U8 rsn_transition[26] = {
+        0x30U, 24U, 0x01U, 0x00U,
+        0x00U, 0x0FU, 0xACU, 0x04U,             /* Group: CCMP */
+        0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U, /* Pairwise: CCMP */
+        0x02U, 0x00U,
+        0x00U, 0x0FU, 0xACU, 0x02U,             /* AKM 1: PSK */
+        0x00U, 0x0FU, 0xACU, 0x08U,             /* AKM 2: SAE */
+        0x8CU, 0x00U                            /* RSN Caps: MFPC=1 + PTKSA replay */
+    };
+    /* 3. Pure WPA3-SAE RSN IE (AKM 08, MFPC|MFPR = 0x00C0) */
+    static const O1W_U8 rsn_sae_only[22] = {
+        0x30U, 20U, 0x01U, 0x00U,
+        0x00U, 0x0FU, 0xACU, 0x04U,
+        0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+        0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x08U,
+        0xC0U, 0x00U
+    };
+    static const O1W_U8 pmkid[16] = {
+        0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xA9,0xBA,0xCB,0xDC,0xED,0xFE,0x0F
+    };
+    static const O1W_U8 tkip_key[16] = {
+        0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,0xB0
+    };
+    static const O1W_U8 tkip_mic[16] = {
+        0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,0xD0
+    };
+    O1_RSN_CAPS parsed;
+    O1W_U8 bcn[320];
+    O1W_U8 assoc_rsn[64];
+    O1W_U32 blen, rlen, ie_off;
+    O1W_TLV_WRITER w;
+    O1W_TLV_MARK m1, m_tkip;
+    O1W_WIRE_CIPHER_KEY_TYPE_INFO kti;
+    O1W_PARSED_ADD_KEYS ak;
+    O1W_WIRE_PRIVACY_EXEMPTION pex;
+    O1W_WDI_TX_METADATA txm;
+    O1W_U32 written = 0, needed = 0;
+    const O1W_U8 *v = 0;
+    O1W_U16 vl = 0;
+
+    t_puts("[Suite 11] v1.0.2.6 Enterprise 802.1X, Transition RSN, AssocReq PMKID, TKIP GTK & Exemptions\r\n");
+    reset_mock_env(O1W_WDI_VERSION_1_1_12);
+    create_sta_port_helper();
+
+    /* A. Parse 802.1X Enterprise RSN IE */
+    CHECK_EQ((O1W_U32)o1_wpa2_parse_rsn_ie(rsn_8021x + 2U, 30U, &parsed), 1U, "parse 802.1X RSN IE ok");
+    CHECK_EQ(parsed.group_cipher, 2U, "802.1X group_cipher == TKIP(2)");
+    CHECK_EQ(parsed.has_ccmp, 1U, "802.1X has_ccmp == 1");
+    CHECK_EQ(parsed.has_8021x, 1U, "802.1X has_8021x == 1");
+    CHECK_EQ(parsed.has_8021x_256, 1U, "802.1X has_8021x_256 == 1");
+    CHECK_EQ(parsed.has_psk, 0U, "802.1X has_psk == 0");
+    CHECK_EQ(parsed.rsn_caps, 0x0080U, "802.1X rsn_caps == 0x0080 (MFPC)");
+    CHECK_EQ(parsed.mgmt_cipher, 6U, "802.1X mgmt_cipher == BIP(6)");
+
+    /* B. Verbatim 802.1X Beacon emission */
+    blen = o1w_build_beacon_body_ies(bcn, sizeof(bcn), (const O1W_U8 *)"ZYZY-Student-Auto", 17U,
+                                     36U, 100U, 0x0431U, rsn_8021x, 32U, 0, 0U, 0, 0U, 12345ULL);
+    CHECK(blen == (12U + 19U + 10U + 3U + 32U), "802.1X verbatim beacon exact length");
+    CHECK((bcn[10] & 0x10U) != 0U, "802.1X beacon Privacy bit set");
+    ie_off = 12U + 19U + 10U + 3U;
+    CHECK(t_memeq(bcn + ie_off, rsn_8021x, 32U), "802.1X RSN IE preserved byte-for-byte in beacon");
+
+    /* C. Parse & Verbatim WPA2/WPA3-Transition Beacon emission */
+    CHECK_EQ((O1W_U32)o1_wpa2_parse_rsn_ie(rsn_transition + 2U, 24U, &parsed), 1U, "parse Transition RSN IE ok");
+    CHECK_EQ(parsed.has_psk, 1U, "Transition has_psk == 1");
+    CHECK_EQ(parsed.has_sae, 1U, "Transition has_sae == 1");
+    CHECK_EQ(parsed.rsn_caps, 0x008CU, "Transition rsn_caps == 0x008C");
+    blen = o1w_build_beacon_body_ies(bcn, sizeof(bcn), (const O1W_U8 *)"Home-WPA23", 10U,
+                                     149U, 100U, 0x0411U, rsn_transition, 26U, 0, 0U, 0, 0U, 999ULL);
+    ie_off = 12U + 12U + 10U + 3U;
+    CHECK(blen == (ie_off + 26U), "Transition beacon exact length");
+    CHECK(t_memeq(bcn + ie_off, rsn_transition, 26U), "Transition RSN IE preserved byte-for-byte (fixes M3 IE_IN_4WAY_DIFFERS)");
+
+    /* D. Parse & Verbatim Pure WPA3-SAE Beacon emission */
+    CHECK_EQ((O1W_U32)o1_wpa2_parse_rsn_ie(rsn_sae_only + 2U, 20U, &parsed), 1U, "parse pure SAE RSN IE ok");
+    CHECK_EQ(parsed.has_psk, 0U, "Pure SAE has_psk == 0");
+    CHECK_EQ(parsed.has_sae, 1U, "Pure SAE has_sae == 1");
+    CHECK_EQ(parsed.rsn_caps, 0x00C0U, "Pure SAE rsn_caps == 0x00C0 (MFPC|MFPR)");
+    blen = o1w_build_beacon_body_ies(bcn, sizeof(bcn), (const O1W_U8 *)"PureWPA3", 8U,
+                                     6U, 100U, 0x0411U, rsn_sae_only, 22U, 0, 0U, 0, 0U, 555ULL);
+    ie_off = 12U + 10U + 10U + 3U;
+    CHECK(t_memeq(bcn + ie_off, rsn_sae_only, 22U), "Pure SAE RSN IE preserved byte-for-byte");
+
+    /* E. AssocReq RSN IE builder for 802.1X (AKM 01), 802.1X-SHA256 (AKM 05), and PMKID */
+    rlen = o1w_build_assoc_rsn_ie(assoc_rsn, sizeof(assoc_rsn),
+                                  O1W_AUTH_RSNA, O1W_CIPHER_CCMP, 2U, O1W_FALSE, 0x0080U,
+                                  O1W_TRUE, O1W_TRUE, O1W_FALSE, O1W_FALSE, 6U, 0, O1W_FALSE);
+    CHECK_EQ(rlen, 22U, "802.1X AssocReq RSN IE len == 22");
+    CHECK_EQ(assoc_rsn[7], 0x02U, "802.1X AssocReq group == TKIP(2)");
+    CHECK_EQ(assoc_rsn[13], 0x04U, "802.1X AssocReq pairwise == CCMP(4)");
+    CHECK_EQ(assoc_rsn[19], 0x01U, "802.1X AssocReq AKM == 00-0F-AC:01 (802.1X)");
+
+    /* 802.1X-SHA256 only AP + PMKID */
+    rlen = o1w_build_assoc_rsn_ie(assoc_rsn, sizeof(assoc_rsn),
+                                  O1W_AUTH_RSNA, O1W_CIPHER_CCMP, 4U, O1W_FALSE, 0x0000U,
+                                  O1W_FALSE, O1W_TRUE, O1W_FALSE, O1W_FALSE, 0U, pmkid, O1W_TRUE);
+    CHECK_EQ(rlen, 40U, "802.1X+PMKID AssocReq RSN IE len == 40");
+    CHECK_EQ(assoc_rsn[1], 38U, "RSN IE body len == 38");
+    CHECK_EQ(assoc_rsn[19], 0x05U, "802.1X-SHA256-only AP selects AKM 05");
+    CHECK_EQ(assoc_rsn[22], 0x01U, "PMKID count == 1");
+    CHECK(t_memeq(assoc_rsn + 24U, pmkid, 16U), "PMKID bytes exact");
+
+    /* F. Capabilities advertise (RSNA, TKIP) in MulticastDataAlgorithmList */
+    o1w_tlv_writer_init(&w, g_oid_buf, sizeof(g_oid_buf));
+    o1w_tlv_write_msg_hdr(&w, O1W_WDI_PORT_ID_ADAPTER, 0U, 810U, 0U);
+    CHECK_EQ(send_wdi_oid(O1W_OID_WDI_GET_ADAPTER_CAPABILITIES, 16U, sizeof(g_oid_buf), &written, &needed),
+             O1W_NDIS_STATUS_SUCCESS, "GET_ADAPTER_CAPABILITIES for RSNA+TKIP check");
     {
-        O1W_U8 bcn_tkip[160], bcn_ccmp[160];
-        static const O1W_U8 test_ssid[6] = { 'H','O','M','E','A','P' };
-        O1W_U32 lt = o1w_build_beacon_body_ex(bcn_tkip, sizeof(bcn_tkip), test_ssid, 6U, 6U, O1W_TRUE, O1W_FALSE, 2U, 0ULL);
-        O1W_U32 lc = o1w_build_beacon_body_ex(bcn_ccmp, sizeof(bcn_ccmp), test_ssid, 6U, 6U, O1W_TRUE, O1W_FALSE, 4U, 0ULL);
-        CHECK(lt >= 55U && lc == lt, "Beacon body lengths match");
-        /* RSN IE starts at offset lt - 22; byte +7 is Group Cipher Suite Type */
-        CHECK_EQ(bcn_tkip[lt - 22U], 0x30U, "TKIP beacon has RSN IE");
-        CHECK_EQ(bcn_tkip[lt - 22U + 7U], 0x02U, "TKIP group cipher byte == 0x02");
-        CHECK_EQ(bcn_ccmp[lc - 22U], 0x30U, "CCMP beacon has RSN IE");
-        CHECK_EQ(bcn_ccmp[lc - 22U + 7U], 0x04U, "CCMP group cipher byte == 0x04");
+        const O1W_U8 *sta_v = 0; O1W_U16 sta_l = 0;
+        int found_rsna_tkip = 0;
+        if (o1w_tlv_find(g_oid_buf + 16U, written - 16U, O1W_TLV_STATION_ATTRIBUTES, &sta_v, &sta_l) &&
+            o1w_tlv_find(sta_v, sta_l, O1W_TLV_MULTICAST_DATA_ALGORITHM_LIST, &v, &vl)) {
+            O1W_U32 idx;
+            for (idx = 0U; idx + 8U <= vl; idx += 8U) {
+                O1W_U32 a = (O1W_U32)v[idx] | ((O1W_U32)v[idx+1] << 8) | ((O1W_U32)v[idx+2] << 16) | ((O1W_U32)v[idx+3] << 24);
+                O1W_U32 c = (O1W_U32)v[idx+4] | ((O1W_U32)v[idx+5] << 8) | ((O1W_U32)v[idx+6] << 16) | ((O1W_U32)v[idx+7] << 24);
+                if (a == O1W_AUTH_RSNA && c == O1W_CIPHER_TKIP) found_rsna_tkip = 1;
+            }
+        }
+        CHECK(found_rsna_tkip, "MulticastDataAlgorithmList includes (RSNA, TKIP)");
+    }
+
+    /* G. Decode WDI_TLV_CIPHER_KEY_TKIP_INFO (0x4B) -> 32B TKIP GTK (16B key + 16B MIC) */
+    o1w_tlv_writer_init(&w, g_tmp_buf, sizeof(g_tmp_buf));
+    o1w_tlv_begin_container(&w, O1W_TLV_SET_CIPHER_KEY_INFO, &m1);
+    o1w_tlv_write_u32(&w, O1W_TLV_CIPHER_KEY_ID, 2U);
+    kti.CipherAlgorithm = O1W_CIPHER_TKIP;
+    kti.Direction       = O1W_KEY_DIR_INBOUND;
+    kti.Static          = 0U;
+    kti.KeyType         = O1W_KEY_TYPE_GROUP;
+    o1w_tlv_write_raw(&w, O1W_TLV_CIPHER_KEY_TYPE_INFO, &kti, (O1W_U32)sizeof(kti));
+    o1w_tlv_begin_container(&w, O1W_TLV_CIPHER_KEY_TKIP_INFO, &m_tkip);
+    o1w_tlv_write_raw(&w, O1W_TLV_CIPHER_KEY_TKIP_KEY, tkip_key, 16U);
+    o1w_tlv_write_raw(&w, O1W_TLV_CIPHER_KEY_TKIP_MIC, tkip_mic, 16U);
+    o1w_tlv_end_container(&w, &m_tkip);
+    o1w_tlv_end_container(&w, &m1);
+    CHECK_EQ(o1w_tlv_decode_add_cipher_keys(g_tmp_buf, w.pos, &ak), O1W_NDIS_STATUS_SUCCESS, "TKIP_INFO GTK decode ok");
+    CHECK_EQ(ak.count, 1U, "TKIP_INFO count == 1");
+    CHECK_EQ(ak.keys[0].cipher_algo, O1W_CIPHER_TKIP, "TKIP_INFO cipher == TKIP");
+    CHECK_EQ(ak.keys[0].key_id, 2U, "TKIP_INFO key_id == 2");
+    CHECK_EQ(ak.keys[0].key_len, 32U, "TKIP_INFO key_len == 32B (16B key + 16B MIC)");
+    CHECK(t_memeq(ak.keys[0].key_bytes, tkip_key, 16U), "TKIP key[0..15] exact");
+    CHECK(t_memeq(ak.keys[0].key_bytes + 16U, tkip_mic, 16U), "TKIP MIC[16..31] exact");
+
+    /* H. Privacy exemption ON_KEY_MAPPING_KEY_UNAVAILABLE honored before AUTHORIZED, blocked after */
+    pex.EtherType           = 0x8988U; /* custom EtherType 0x8889 (BE) to avoid 0x888E shortcut */
+    pex.ExemptionActionType = O1W_WDI_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE;
+    pex.ExemptionPacketType = 3U;
+    o1w_tlv_writer_init(&w, g_oid_buf, sizeof(g_oid_buf));
+    o1w_tlv_write_msg_hdr(&w, 0U, 0U, 811U, 0U);
+    o1w_tlv_write_raw(&w, O1W_TLV_PRIVACY_EXEMPTION_ENTRY, &pex, (O1W_U32)sizeof(pex));
+    CHECK_EQ(send_wdi_oid(O1W_OID_WDI_SET_PRIVACY_EXEMPTION_LIST, w.pos, 64U, 0, 0), O1W_NDIS_STATUS_SUCCESS, "SET_PRIVACY_EXEMPT ON_UNAVAIL");
+    t_zero(&txm, (uint32_t)sizeof(txm));
+    txm.Ethertype = 0x8889U;
+    txm.ExemptionAction = O1W_WDI_EXEMPT_NO_EXEMPTION;
+    g_env.shim.ports[0].link_state = O1W_LINK_ASSOCIATED;
+    CHECK(o1w_shim_is_frame_exempt(&g_env.shim.ports[0], &txm), "ON_UNAVAIL exempt while ASSOCIATED");
+    g_env.shim.ports[0].link_state = O1W_LINK_AUTHORIZED;
+    CHECK(!o1w_shim_is_frame_exempt(&g_env.shim.ports[0], &txm), "ON_UNAVAIL NOT exempt once AUTHORIZED");
+
+    /* I. Connected -> TASK_DOT11_RESET tears down peer AND calls hw_reset (Event 4003 RecoveryType=4) */
+    {
+        O1W_ASSOC_RESULT_DESC ard;
+        static const O1W_U8 ap_mac[6] = { 0xD4, 0x61, 0x9D, 0x11, 0x22, 0x33 };
+        t_zero(&ard, (uint32_t)sizeof(ard));
+        t_copy(ard.bssid, ap_mac, 6U);
+        ard.assoc_status = O1W_ASSOC_STATUS_SUCCESS;
+        ard.auth_algo = O1W_AUTH_RSNA;
+        ard.active_phy_type = O1W_PHY_TYPE_VHT;
+        o1w_shim_notify_assoc_complete(&g_env.shim, 0U, 812U, &ard, 866000U, 866000U, 85U);
+        CHECK(g_env.shim.ports[0].peer_created, "Peer created before DOT11_RESET");
+        g_env.hw_reset_cnt = 0U;
+        g_env.ind_count = 0U;
+        o1w_tlv_writer_init(&w, g_oid_buf, sizeof(g_oid_buf));
+        o1w_tlv_write_msg_hdr(&w, 0U, 0U, 813U, 0U);
+        o1w_tlv_write_u8(&w, O1W_TLV_DOT11_RESET_PARAMETERS, 1U);
+        CHECK_EQ(send_wdi_oid(O1W_OID_WDI_TASK_DOT11_RESET, w.pos, 64U, 0, 0), O1W_NDIS_STATUS_SUCCESS, "Connected DOT11_RESET M3");
+        o1w_shim_run_pending_task(&g_env.shim);
+        CHECK_EQ(g_env.hw_reset_cnt, 1U, "Connected DOT11_RESET invoked hw_reset");
+        CHECK(!g_env.shim.ports[0].peer_created, "Connected DOT11_RESET tore down peer");
+        CHECK_EQ(g_env.shim.ports[0].link_state, O1W_LINK_DISCONNECTED, "Connected DOT11_RESET -> DISCONNECTED");
+        CHECK_EQ(g_env.inds[0].code, O1W_IND_WDI_DOT11_RESET_COMPLETE, "DOT11_RESET_COMPLETE indicated");
+    }
+}
+
+/* =========================================================================
+ * Suite 12: v1.0.2.8 Regression Tests (Multi-Cipher Lists, Peer Hygiene, >32 TX Burst)
+ * ========================================================================= */
+static void suite_12_v1028_5ghz_coldboot_dhcp_fixes(void)
+{
+    O1W_TLV_WRITER w;
+    O1W_TLV_MARK m1;
+    O1W_PARSED_CONNECT pc;
+    O1W_U32 auths[2]  = { O1W_AUTH_RSNA, O1W_AUTH_RSNA_PSK };
+    O1W_U32 ucasts[2] = { O1W_CIPHER_TKIP, O1W_CIPHER_CCMP };
+    O1W_U32 mcasts[3] = { O1W_CIPHER_TKIP, O1W_CIPHER_CCMP, O1W_CIPHER_GCMP };
+    O1W_U8  cs[13];
+
+    t_puts("[Suite 12] v1.0.2.8 5GHz / cold-boot / DHCP regression fixes...\r\n");
+
+    /* A. Multi-entry AUTH / UNICAST / MULTICAST cipher list decoding */
+    t_zero(cs, (uint32_t)sizeof(cs));
+    o1w_tlv_writer_init(&w, g_tmp_buf, sizeof(g_tmp_buf));
+    o1w_tlv_begin_container(&w, O1W_TLV_CONNECT_PARAMETERS, &m1);
+    o1w_tlv_write_raw(&w, O1W_TLV_CONNECTION_SETTINGS, cs, 13U);
+    o1w_tlv_write_raw(&w, O1W_TLV_SSID, "HONOR-T40P0U", 12U);
+    o1w_tlv_write_raw(&w, O1W_TLV_AUTH_ALGO_LIST, auths, 8U);
+    o1w_tlv_write_raw(&w, O1W_TLV_UNICAST_CIPHER_ALGO_LIST, ucasts, 8U);
+    o1w_tlv_write_raw(&w, O1W_TLV_MULTICAST_CIPHER_ALGO_LIST, mcasts, 12U);
+    o1w_tlv_end_container(&w, &m1);
+    CHECK_EQ(o1w_tlv_decode_connect_params(g_tmp_buf, w.pos, &pc), O1W_NDIS_STATUS_SUCCESS, "Multi-list connect decode ok");
+    CHECK_EQ(pc.auth_count, 2U, "auth_count == 2");
+    CHECK_EQ(pc.auth_algos[0], O1W_AUTH_RSNA, "auth_algos[0] == RSNA");
+    CHECK_EQ(pc.auth_algos[1], O1W_AUTH_RSNA_PSK, "auth_algos[1] == RSNA_PSK");
+    CHECK_EQ(pc.ucast_count, 2U, "ucast_count == 2");
+    CHECK_EQ(pc.ucast_ciphers[1], O1W_CIPHER_CCMP, "ucast_ciphers[1] == CCMP");
+    CHECK_EQ(pc.mcast_count, 3U, "mcast_count == 3");
+    CHECK_EQ(pc.mcast_ciphers[0], O1W_CIPHER_TKIP, "mcast_ciphers[0] == TKIP");
+    CHECK_EQ(pc.mcast_ciphers[1], O1W_CIPHER_CCMP, "mcast_ciphers[1] == CCMP");
+    CHECK_EQ(pc.mcast_ciphers[2], O1W_CIPHER_GCMP, "mcast_ciphers[2] == GCMP");
+
+    /* B. BSSID change during assoc tears down old peer and recreates peer cleanly */
+    reset_mock_env(O1W_WDI_VERSION_1_1_12);
+    o1w_shim_open_adapter(&g_env.shim);
+    o1w_shim_start_operation(&g_env.shim);
+    {
+        O1W_WIRE_CREATE_PORT_PARAMS cp;
+        O1W_ASSOC_RESULT_DESC ard;
+        static const O1W_U8 ap1[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x01 };
+        static const O1W_U8 ap2[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x02 };
+        cp.OpModeMask = O1W_WDI_OPERATION_MODE_STA; cp.NdisPortNumber = 0U;
+        o1w_tlv_writer_init(&w, g_oid_buf, sizeof(g_oid_buf));
+        o1w_tlv_write_msg_hdr(&w, O1W_WDI_PORT_ID_ADAPTER, 0U, 900U, 0U);
+        o1w_tlv_write_raw(&w, O1W_TLV_CREATE_PORT_PARAMETERS, &cp, (O1W_U32)sizeof(cp));
+        CHECK_EQ(send_wdi_oid(O1W_OID_WDI_TASK_CREATE_PORT, w.pos, 64U, 0, 0), O1W_NDIS_STATUS_SUCCESS, "Suite12 CREATE_PORT");
+        o1w_shim_run_pending_task(&g_env.shim);
+
+        t_zero(&ard, (uint32_t)sizeof(ard));
+        t_copy(ard.bssid, ap1, 6U);
+        ard.assoc_status = O1W_ASSOC_STATUS_SUCCESS;
+        ard.auth_algo = O1W_AUTH_RSNA_PSK;
+        ard.active_phy_type = O1W_PHY_TYPE_VHT;
+        o1w_shim_notify_assoc_complete(&g_env.shim, 0U, 901U, &ard, 866000U, 866000U, 90U);
+        CHECK_EQ(g_env.peer_create_cnt, 1U, "First AP creates peer");
+
+        t_copy(ard.bssid, ap2, 6U);
+        o1w_shim_notify_assoc_complete(&g_env.shim, 0U, 902U, &ard, 866000U, 866000U, 88U);
+        CHECK_EQ(g_env.peer_delete_cnt, 1U, "BSSID switch tore down stale peer first");
+        CHECK_EQ(g_env.peer_create_cnt, 2U, "BSSID switch recreated peer for new BSSID");
+        CHECK_EQ(g_env.tx_restart_cnt, 2U, "BSSID switch restarted TX queue for new peer");
+
+        /* C. TASK_CONNECT failure tears down peer and sets DISCONNECTED */
+        m_hw_connect_fail_mode = O1W_NDIS_STATUS_FAILURE;
+        o1w_tlv_writer_init(&w, g_oid_buf, sizeof(g_oid_buf));
+        o1w_tlv_write_msg_hdr(&w, 0U, 0U, 903U, 0U);
+        o1w_tlv_begin_container(&w, O1W_TLV_CONNECT_PARAMETERS, &m1);
+        o1w_tlv_write_raw(&w, O1W_TLV_CONNECTION_SETTINGS, cs, 13U);
+        o1w_tlv_write_raw(&w, O1W_TLV_SSID, "NEW-AP", 6U);
+        o1w_tlv_end_container(&w, &m1);
+        CHECK_EQ(send_wdi_oid(O1W_OID_WDI_TASK_CONNECT, w.pos, 64U, 0, 0), O1W_NDIS_STATUS_SUCCESS, "TASK_CONNECT fail M3");
+        o1w_shim_run_pending_task(&g_env.shim);
+        m_hw_connect_fail_mode = O1W_NDIS_STATUS_PENDING;
+        CHECK(!g_env.shim.ports[0].peer_created, "Failed TASK_CONNECT tore down stale peer");
+        CHECK_EQ(g_env.shim.ports[0].link_state, O1W_LINK_DISCONNECTED, "Failed TASK_CONNECT -> DISCONNECTED");
+        CHECK_EQ(g_env.peer_delete_cnt, 2U, "Failed TASK_CONNECT invoked PeerDelete");
+    }
+
+    /* D. tal_tx_data_send drains >32 queued frames in one callback */
+    {
+        static O1W_NET_BUFFER_LIST burst_nbls[40];
+        static O1W_WDI_FRAME_METADATA burst_meta[40];
+        O1W_U32 i;
+        for (i = 0U; i < 40U; ++i) {
+            t_zero(&burst_nbls[i], (uint32_t)sizeof(burst_nbls[i]));
+            t_zero(&burst_meta[i], (uint32_t)sizeof(burst_meta[i]));
+            burst_meta[i].FrameID = (O1W_WDI_FRAME_ID)(i + 1U);
+            burst_meta[i].u.txMetaData.Ethertype = 0x0800U;
+            burst_meta[i].u.txMetaData.bTxCompleteRequired = 1U;
+            o1w_nbl_set_meta(&burst_nbls[i], &burst_meta[i]);
+            burst_nbls[i].Next = (i + 1U < 40U) ? &burst_nbls[i + 1U] : (O1W_NET_BUFFER_LIST *)0;
+        }
+        g_env.mock_tx_dequeue_head = &burst_nbls[0];
+        g_env.hw_tx_cnt = 0U;
+        g_env.tx_transfer_comp_cnt = 0U;
+        g_env.tx_send_comp_cnt = 0U;
+        g_env.tal_handlers.TxDataSendHandler(g_env.tal_ctx, 0U, 1U, 0U, 40U, 0U, O1W_FALSE);
+        CHECK_EQ(g_env.hw_tx_cnt, 40U, "tal_tx_data_send drained all 40 frames (>32)");
+        CHECK_EQ(g_env.tx_transfer_comp_cnt, 40U, "All 40 frames transfer-completed");
+        CHECK_EQ(g_env.tx_send_comp_cnt, 40U, "All 40 frames send-completed");
+        CHECK(g_env.mock_tx_dequeue_head == (O1W_NET_BUFFER_LIST *)0, "TX dequeue list fully emptied");
     }
 }
 
@@ -1125,9 +1445,11 @@ void mainCRTStartup(void)
     suite_8_native_8023_tal_datapath();
     suite_9_disconnect_radio_power_stats_abort();
     suite_10_negative_and_bounds_fuzzing();
+    suite_11_enterprise_8021x_transition_tkip_gtk();
+    suite_12_v1028_5ghz_coldboot_dhcp_fixes();
 
     t_puts("=== SUMMARY: checks="); t_putu(g_checks);
     t_puts(" failures="); t_putu(g_fails);
-    t_puts(g_fails == 0 ? " [ALL 10/10 SUITES PASS] ===\r\n" : " [FAILED] ===\r\n");
+    t_puts(g_fails == 0 ? " [ALL 12/12 SUITES PASS] ===\r\n" : " [FAILED] ===\r\n");
     ExitProcess(g_fails == 0 ? 0U : 1U);
 }
