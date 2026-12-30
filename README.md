@@ -1,6 +1,6 @@
 # O1-WoA-Drivers (Windows on ARM64 Drivers & Guides for Xiaomi XRING O1)
 
-本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun` / 小米 Pad 7S Pro `violin`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如手写笔、自动旋转传感器等）暂不合入主分支，待单模块实机验收后再逐步合入。
+本仓库仅收录 **已在实机（小米 Pad 7 Ultra `jinghu` / 小米 15S Pro `dijun` / 小米 Pad 7S Pro `violin`）通过启动或功能验证的 Windows 11 ARM64 驱动源码与构建脚手架**。未经过实机验证或仍处于早期实验/半成品阶段的驱动（如手写笔、CPU 调频等）暂不合入主分支，待单模块实机验收后再逐步合入。
 
 > **合规说明**：本仓库不包含任何微软闭源二进制（如原版 `storufs.sys`、`ntoskrnl.exe`、`ndis.sys`）、不包含任何 OEM 闭源固件（如 `WIFI_*MT6639*.bin`、`o1touch_fw.bin`）与厂商内核模块源码，也不包含测试签名私钥。所有依赖固件均需用户从本机 Android `/vendor/firmware/`、`/odm/firmware/` 或 Windows 11 ARM64 镜像自行提取。
 
@@ -20,6 +20,7 @@
 | **实体按键 (音量/电源)** | `drivers/buttons/` (`o1btn v1.0.0.5` + `o1btnslide`, `jinghu`/`dijun`/`violin`)<br>`drivers/buttons_violin/` (`o1btn v1.0.0.1`, legacy) | `XRNG0B01` | ✅ 音量 + 锁屏 + 滑动关机全通过 | ✅ 同架构支持 | ✅ 已移植 (`O1BTN_TARGET_VIOLIN`) | 基于 XRING SPMI PMIC 的三集合 HID Minidriver（Consumer + System Control + Keyboard，带 `\BaseNamedObjects\O1SpmiFfaSync` 锁）：支持**短按锁屏/唤醒 (`Win+L`)**、**长按 ≥1.2s 调起原生 `SlideToShutDown.exe`**（配套零 CPU 无窗口助手 `o1btnslide.exe`）及音量 +/- / 静音组合键；`v1.0.0.5` 新增 `O1BTN_TARGET_VIOLIN` (`PID 0x0B03`) |
 | **磁吸 POGO 键盘与触控板** | `drivers/pogo_keyboard_violin/` (`o1pogo v1.0.0.8`) | `XRNG8030` | ✅ 已适配（与 `violin` 硬件引脚一致） | — | ✅ 已实机验证 | 小米 Pad 7 Ultra (`jinghu`) 与 Pad 7S Pro (`violin`) 通用官方磁吸键盘 Nanosic WN8030 驱动，支持键盘打字、Fn 媒体键、背光与触控板（需从本机 `/odm/firmware/MCU_Upgrade.bin` 提取为 `o1pogo_fw.bin`） |
 | **磁吸霍尔保护套传感器** | `drivers/hall_violin/` (`o1hall v1.0.0.1` + `o1hallctl`) | `XRNG0D01` | ⏳ 待单测 | — | ✅ 已实机验证 | 纯 C 零 WDF HID Minidriver：监听 LPIS GPIO_004（合盖）与 GPIO_010（背面翻折，严格满足 PRJ-060 `< 0x800` 安全红线），实现合盖自动 `Win+L` 锁屏/休眠与开盖唤醒，并联动 `o1touch v1.0.0.6` 合盖防误触 |
+| **重力 / 陀螺仪（自动旋转）** | `drivers/sensor_violin/` (`o1sensor v1.0.0.23` + `o1sensorctl` + `o1sensor_install`) | `ROOT\O1SENSOR` | ⏳ 待单测 | ⏳ 待单测 | ✅ 四向自动旋转已实机验证 | 纯 C 零 WDF HID Sensor Collection Minidriver（3D 加速度计 + 3D 陀螺仪）：直连 `LPIS_IPC_NS` (`0xE1509000`) 与 SensorHub `app_router`，原生兼容 **HyperOS 4.0（4B `u32` ID）与 HyperOS 3.0（16B UUID）双协议**，内置纯整数 IEEE-754 解码（0 SIMD/FP）与 `ORIENTATION_270`→Windows 横屏重力坐标变换，配合 `o1disp v1.0.0.13` 实机验证 0°/90°/180°/270° 四向自动旋转与热更新 0 蓝屏 |
 | **音频链路 (原生 PortCls WaveRT + DSP)** | `drivers/audio/` (`o1audio v1.0.4.1` + `o1audioctl`, `jinghu`/`dijun`)<br>`drivers/audio_violin/` (`o1audio v1.0.2.7` + `o1audioctl`, `violin`) | `XRNG0A01` | ✅ 8 扬声器原生外放实机全通 | ✅ 双扬声器 2× CS35L43 + Halo DSP 实机全通 | ✅ 6 扬声器 + CS47L92 内置麦克风实机全通 | 纯 C 零 WDF 实现 Windows 原生 `portcls.sys` WaveRT 音频栈 + ADSP 邮箱直通：`jinghu` 为 8 颗 Cirrus Halo DSP（4× CS35L43 + 4× CS35L45，需提取 15 个固件/校准文件至 `C:\Windows\O1Drivers\o1audio\fw\`）；`dijun` (`v1.0.4.1`) 实机验证双扬声器 2× CS35L43 + Halo DSP 零欠载并修复破音；`violin` (`v1.0.2.7`) 为 HiFi5 ADSP + TDM7/TDM8 6× CS35L43 外放 + **CS47L92（I2C2 `0x1A` 经 xsp1 FF-A 安全 pinctrl + LMS_CRG 12.288 MHz MCLK1 + TDM9_TX）原生 WaveRT 麦克风录音**完整闭环 |
 | **NPU (XRING HPC/VDSP)** | `drivers/npu_hpc/` (`o1npu v1.0.1.1` + `o1npuctl`) | `XRNG0400` | ⚠️ 安全遥测已通（无算力栈） | ⚠️ 安全遥测已通（无算力栈） | ⏳ 待单测 | 设备管理器归类“神经处理器 (`ComputeAccelerator`)”，Stage 1..3 只读遥测 0-SEA 稳定启动；**已知限制：暂未实现 MCDM/推理执行栈** |
 | **PMIC RTC & 温控遥测** | `drivers/rtc_thermal/` (`o1rtctherm` + `o1rtcthermctl`) | `XRNG0C01` | ⏳ 待单测 | ✅ 已实机验证 | ⏳ 待单测 | `dijun` 实机稳定采集温度与 CPU 频率（`36~42°C`）无崩溃，已加固 SPMI 互斥锁 |
@@ -28,7 +29,7 @@
 ## 暂未合入（开发中 / 半成品）模块清单
 
 以下模块虽有离线原型代码，但尚未在实机完成完整功能闭环，暂不随本仓库主分支发布：
-- CPU 调频（`o1cpufreq`）、自动旋转传感器（`o1sensor`）、Pad 触控笔（`o1pen`）
+- CPU 调频（`o1cpufreq`）、Pad 触控笔（`o1pen`）
 
 ## 致谢 (Acknowledgements)
 
