@@ -43,7 +43,8 @@ sc.exe start o1tee
 .\o1fp_install.exe
 pnputil /add-driver .\o1fp.inf /install
 
-# 3. 启动 Windows 生物识别服务并验证
+# 3. 配置 WbioSrvc 依赖 o1tee（保证重启时 o1tee.sys 先于 WbioSrvc 就绪）并验证
+sc.exe config WbioSrvc depend= RpcSs/o1tee
 Set-Service WbioSrvc -StartupType Automatic
 Restart-Service WbioSrvc
 .\o1fp_test.exe winbio   # 预期输出 WinBioEnumBiometricUnits hr=0x00000000 count=1

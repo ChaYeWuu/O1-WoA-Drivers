@@ -542,9 +542,17 @@ int o1fp_tee_open(O1FP_TEE_CTX **out_ctx) {
     if (!ctx) return -1;
     mzero(ctx, sizeof(*ctx));
 
-    ctx->drv = CreateFileA(O1TEE_WIN32_PATH, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    /* Retry up to 15s during boot in case WbioSrvc starts before o1tee.sys finishes creating \\.\O1Tee */
+    DWORD last_err = 0;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        ctx->drv = CreateFileA(O1TEE_WIN32_PATH, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (ctx->drv != INVALID_HANDLE_VALUE) break;
+        last_err = GetLastError();
+        if (last_err != 2u && last_err != 3u && last_err != 5u && last_err != 32u) break;
+        Sleep(500u);
+    }
     if (ctx->drv == INVALID_HANDLE_VALUE) {
-        o1fp_log_kv("tee_open: CreateFile \\\\.\\O1Tee fail", (int64_t)GetLastError(), 0, 0);
+        o1fp_log_kv("tee_open: CreateFile \\\\.\\O1Tee fail", (int64_t)last_err, 0, 0);
         VirtualFree(ctx, 0, MEM_RELEASE);
         return -2;
     }

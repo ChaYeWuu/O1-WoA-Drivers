@@ -7,7 +7,7 @@ Class       = Biometric
 ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769123}
 Provider    = %ProviderName%
 CatalogFile = o1fp.cat
-DriverVer   = 12/31/2026,1.0.0.4
+DriverVer   = 12/31/2026,1.0.0.5
 PnpLockdown = 1
 
 [ClassInstall32]
