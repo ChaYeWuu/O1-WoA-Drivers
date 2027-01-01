@@ -772,6 +772,70 @@ static void test_otg_hub_no_false_charging(void) {
     }
 }
 
+/* =========================================================================
+ * Test 10: Dual-Parallel Single-FG Miss Scaling (No 40%->20% Drop) & CP Soft-Start No Flicker
+ * ========================================================================= */
+static void test_dual_fg_no_halving_and_cp_no_flicker(void) {
+    O1BATT_FG_SAMPLE fg_m, fg_s, fg_bad;
+    O1BATT_SC6601A_SAMPLE sc;
+    O1BATT_STATUS_INFO st_both, st_s_only, st_m_only, st_dijun, st_cp, st_fb;
+
+    memset(&fg_m,   0, sizeof(fg_m));
+    memset(&fg_s,   0, sizeof(fg_s));
+    memset(&fg_bad, 0, sizeof(fg_bad));
+    memset(&sc,     0, sizeof(sc));
+
+    fg_m.valid = 1U; fg_m.voltage_mv = 3820U; fg_m.current_ma = -250; fg_m.avg_current_ma = -240;
+    fg_m.soc_pct = 40U; fg_m.soh_pct = 97U; fg_m.rm_mah = 1932U; fg_m.fcc_mah = 4845U; fg_m.dc_mah = 5305U;
+    fg_m.temp_dk = 3052U; fg_m.tte_min = 460U; fg_m.ttf_min = 0xFFFFU;
+
+    fg_s.valid = 1U; fg_s.voltage_mv = 3820U; fg_s.current_ma = -240; fg_s.avg_current_ma = -230;
+    fg_s.soc_pct = 40U; fg_s.soh_pct = 97U; fg_s.rm_mah = 1930U; fg_s.fcc_mah = 4844U; fg_s.dc_mah = 5305U;
+    fg_s.temp_dk = 3052U; fg_s.tte_min = 470U; fg_s.ttf_min = 0xFFFFU;
+
+    /* Baseline: both FGs healthy */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, 0U, &st_both);
+    /* Master transient NACK (I2C20 bus contention with SC8585), Slave healthy */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_bad, &fg_s, &sc, 0U, 0U, 0U, &st_s_only);
+    CHECK(st_s_only.topology == O1BATT_TOPO_DUAL_PARALLEL &&
+          st_s_only.remaining_mah == 3860U && st_s_only.full_charge_mah == 9688U && st_s_only.design_mah == 10610U &&
+          st_s_only.current_ma == -480 && st_s_only.remaining_mwh >= (st_both.remaining_mwh - 50U),
+          "Violin master FG transient miss scales slave x2 (no 40%->20% Windows capacity halving)");
+
+    /* Slave transient NACK, Master healthy */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_bad, &sc, 0U, 0U, 0U, &st_m_only);
+    CHECK(st_m_only.topology == O1BATT_TOPO_DUAL_PARALLEL &&
+          st_m_only.remaining_mah == 3864U && st_m_only.design_mah == 10610U && st_m_only.current_ma == -500,
+          "Violin slave FG transient miss scales master x2");
+
+    /* Single-cell dijun must NOT scale x2 */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_DIJUN, O1BATT_TOPO_DIJUN_1S, &fg_m, &fg_bad, &sc, 0U, 0U, 0U, &st_dijun);
+    CHECK(st_dijun.topology == O1BATT_TOPO_DIJUN_1S &&
+          st_dijun.remaining_mah == 1932U && st_dijun.design_mah == 5305U && st_dijun.current_ma == -250,
+          "Single-cell dijun does NOT double capacity or current");
+
+    /* Emergency SC6601A VBAT fallback on violin uses 10610mAh 1S2P capacity */
+    sc.valid = 1U; sc.online = 0U; sc.vbat_mv = 3820U; sc.die_temp_c = 38;
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_bad, &fg_bad, &sc, 0U, 0U, 0U, &st_fb);
+    CHECK(st_fb.topology == O1BATT_TOPO_DUAL_PARALLEL && st_fb.design_mah == 10610U && st_fb.full_charge_mah == 10610U,
+          "Violin VBAT emergency fallback preserves 10610mAh dual-pack denominator");
+
+    /* CP soft-start first second: SC6601A Buck paused (online=0, vbus=3mV), FG momentarily -2300mA -> steady ON_LINE|CHARGING */
+    fg_m.current_ma = -1150; fg_m.avg_current_ma = -1150;
+    fg_s.current_ma = -1150; fg_s.avg_current_ma = -1150;
+    sc.valid = 1U; sc.online = 0U; sc.vbus_mv = 3U; sc.ibus_ma = 5U; sc.chg_phase = O1BATT_CHG_STAT_NONE;
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 0U, 1U, &st_cp);
+    CHECK((st_cp.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING) &&
+          (st_cp.power_state & O1BATT_PWR_DISCHARGING) == 0U,
+          "Active CP soft-start with paused Buck & negative pack current keeps ON_LINE|CHARGING (zero icon flicker)");
+
+    /* OTG sourcing still takes strict precedence over cp_active */
+    o1batt_combine_telemetry_v3(O1BATT_BOARD_VIOLIN, O1BATT_TOPO_DUAL_PARALLEL, &fg_m, &fg_s, &sc, 0U, 1U, 1U, &st_cp);
+    CHECK((st_cp.power_state & (O1BATT_PWR_ON_LINE | O1BATT_PWR_CHARGING)) == 0U &&
+          (st_cp.power_state & O1BATT_PWR_DISCHARGING) != 0U,
+          "OTG sourcing overrides cp_active and reports DISCHARGING");
+}
+
 int main(void) {
     test_sc6601_adc_live_and_freeze();
     test_sc6601_allowlist_and_ovp14();
@@ -782,6 +846,7 @@ int main(void) {
     test_mipps_crypto_and_apdo();
     test_cp_pps_engine();
     test_otg_hub_no_false_charging();
+    test_dual_fg_no_halving_and_cp_no_flicker();
 
     printf("[HOST TESTS] passed=%d failed=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

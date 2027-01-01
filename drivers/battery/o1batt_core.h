@@ -1211,7 +1211,7 @@ static inline void o1batt_compute_safe_charge_policy(
  * 7. Multi-Topology Telemetry Combiner (1S / 2S / Dual-Parallel + SC6601A Fallback)
  * ========================================================================= */
 
-static inline void o1batt_combine_telemetry_ex(
+static inline void o1batt_combine_telemetry_v3(
     uint32_t                     board_id,
     uint32_t                     configured_topo,
     const O1BATT_FG_SAMPLE      *fg_master,
@@ -1219,6 +1219,7 @@ static inline void o1batt_combine_telemetry_ex(
     const O1BATT_SC6601A_SAMPLE *sc,
     uint32_t                     pmic_chg_det,
     uint32_t                     otg_sourcing,
+    uint32_t                     cp_active,
     O1BATT_STATUS_INFO          *st
 ) {
     int m_ok = 0, s_ok = 0;
@@ -1229,6 +1230,7 @@ static inline void o1batt_combine_telemetry_ex(
     uint32_t temp_dk = 2982U, cc = 0U, tte = 0xFFFFU, ttf = 0xFFFFU, flags = 0U;
     int32_t  curr_ma = 0, avg_ma = 0;
     uint32_t sc_online = 0U, sc_charging = 0U, pwr = 0U, fully_charged = 0U;
+    uint32_t is_dual_pack = (board_id == O1BATT_BOARD_VIOLIN || configured_topo == O1BATT_TOPO_DUAL_PARALLEL) ? 1U : 0U;
 
     if (!st) return;
 
@@ -1271,20 +1273,26 @@ static inline void o1batt_combine_telemetry_ex(
                 ((fg_master->flags | fg_slave->flags) & BQ27Z561_FLAG_DSG);
     } else if (m_ok || s_ok) {
         const O1BATT_FG_SAMPLE *g = m_ok ? fg_master : fg_slave;
+        /* On 1S2P dual-parallel packs (violin), if one bq27z561 transiently NACKs (e.g. I2C20
+         * contention with SC8585 Master), scale the surviving symmetric cell x2 so remaining_mwh
+         * does not drop to 50% against Windows battc's cached FullChargedCapacity (40% -> 20% bug)! */
+        uint32_t scale = (is_dual_pack && g->dc_mah < 7500U) ? 2U : 1U;
         volt_mv = g->voltage_mv;
-        curr_ma = g->current_ma;
-        avg_ma  = g->avg_current_ma;
+        curr_ma = (int32_t)g->current_ma * (int32_t)scale;
+        avg_ma  = (int32_t)g->avg_current_ma * (int32_t)scale;
         soc     = g->soc_pct;
         soh     = g->soh_pct;
-        rm_mah  = g->rm_mah;
-        fcc_mah = g->fcc_mah;
-        dc_mah  = g->dc_mah;
+        rm_mah  = (uint32_t)g->rm_mah  * scale;
+        fcc_mah = (uint32_t)g->fcc_mah * scale;
+        dc_mah  = (uint32_t)g->dc_mah  * scale;
         temp_dk = g->temp_dk;
         cc      = g->cycle_count;
         tte     = g->tte_min;
         ttf     = g->ttf_min;
         flags   = g->flags;
-        if (volt_mv > O1BATT_VOLT_MAX_1S_MV) {
+        if (scale == 2U) {
+            eff_topo = O1BATT_TOPO_DUAL_PARALLEL;
+        } else if (volt_mv > O1BATT_VOLT_MAX_1S_MV) {
             eff_topo = O1BATT_TOPO_JINGHU_2S;
         } else if (eff_topo == O1BATT_TOPO_AUTO) {
             eff_topo = O1BATT_TOPO_DIJUN_1S;
@@ -1293,12 +1301,13 @@ static inline void o1batt_combine_telemetry_ex(
         /* Emergency SC6601A VBAT_ADC fallback when I2C20 fuel gauge is temporarily unavailable */
         uint32_t ratio = (board_id == O1BATT_BOARD_JINGHU || configured_topo == O1BATT_TOPO_JINGHU_2S) ? 2U : 1U;
         uint32_t cell_mv = sc->vbat_mv;
-        eff_topo = (ratio == 2U) ? O1BATT_TOPO_JINGHU_2S : O1BATT_TOPO_DIJUN_1S;
+        eff_topo = (ratio == 2U) ? O1BATT_TOPO_JINGHU_2S
+                                 : (is_dual_pack ? O1BATT_TOPO_DUAL_PARALLEL : O1BATT_TOPO_DIJUN_1S);
         volt_mv  = cell_mv * ratio;
         if (cell_mv <= 3300U) soc = 0U;
         else if (cell_mv >= 4350U) soc = 100U;
         else soc = ((cell_mv - 3300U) * 100U) / (4350U - 3300U);
-        dc_mah  = (ratio == 2U) ? 6000U : 6100U;
+        dc_mah  = (ratio == 2U) ? 6000U : (is_dual_pack ? 10610U : 6100U);
         fcc_mah = dc_mah;
         rm_mah  = (fcc_mah * soc) / 100U;
         temp_dk = (uint32_t)(2732 + sc->die_temp_c * 10);
@@ -1311,32 +1320,35 @@ static inline void o1batt_combine_telemetry_ex(
     if (soh > 100U) soh = 100U;
 
     series = (eff_topo == O1BATT_TOPO_JINGHU_2S || volt_mv > O1BATT_VOLT_MAX_1S_MV) ? 2U : 1U;
-    if (dc_mah == 0U) dc_mah = (fcc_mah > 0U) ? fcc_mah : ((series == 2U) ? 6000U : 6100U);
+    if (dc_mah == 0U) dc_mah = (fcc_mah > 0U) ? fcc_mah : ((series == 2U) ? 6000U : (is_dual_pack ? 10610U : 6100U));
     if (fcc_mah == 0U) fcc_mah = dc_mah;
 
     /* Determine Windows BATTERY_STATUS.PowerState flags.
      * CRITICAL: When tablet is sourcing 5V OTG boost to a USB Hub/peripheral (otg_sourcing != 0),
-     * VBUS reads ~5V from our OWN boost regulator — NEVER report ON_LINE or CHARGING! */
+     * VBUS reads ~5V from our OWN boost regulator — NEVER report ON_LINE or CHARGING!
+     * Conversely, when Dual SC8585 Charge Pump is actively running (cp_active != 0), SC6601A Buck
+     * is paused (sc.online==0) and during soft-start ramp net battery current can briefly be negative
+     * — keep ON_LINE | CHARGING steady so the Windows charging icon never flickers! */
     if (sc && sc->valid && !otg_sourcing) {
         sc_online   = sc->online;
         sc_charging = (sc_online && sc->chg_phase >= O1BATT_CHG_STAT_TRICKLE && sc->chg_phase <= O1BATT_CHG_STAT_CV) ? 1U : 0U;
     }
     /* Guard against ghost 5V VBUS / unpowered Hub backfeed when Fuel Gauge shows active discharge
      * and SC6601A draws negligible input current (<50mA) with no active charging phase. */
-    if (sc_online && (m_ok || s_ok) && curr_ma < -150 && avg_ma < -150 &&
+    if (sc_online && !cp_active && (m_ok || s_ok) && curr_ma < -150 && avg_ma < -150 &&
         sc && sc->valid && sc->ibus_ma < 50U && sc->vbus_mv < 6000U && !sc_charging) {
         sc_online = 0U;
     }
-    if (sc_online || (!otg_sourcing && pmic_chg_det) || curr_ma > 50) {
+    if (sc_online || (!otg_sourcing && (pmic_chg_det || cp_active)) || curr_ma > 50) {
         pwr |= O1BATT_PWR_ON_LINE;
     }
     fully_charged = (((flags & BQ27Z561_FLAG_FC) != 0U) ||
-                     (sc && sc->valid && !otg_sourcing && sc->chg_phase == O1BATT_CHG_STAT_TERM_FULL) ||
+                     (sc && sc->valid && !otg_sourcing && !cp_active && sc->chg_phase == O1BATT_CHG_STAT_TERM_FULL) ||
                      (soc >= 100U && (pwr & O1BATT_PWR_ON_LINE) != 0U && curr_ma <= 50)) ? 1U : 0U;
 
-    if ((pwr & O1BATT_PWR_ON_LINE) != 0U && !fully_charged && (sc_charging || curr_ma > 20)) {
+    if ((pwr & O1BATT_PWR_ON_LINE) != 0U && !fully_charged && (sc_charging || (!otg_sourcing && cp_active) || curr_ma > 20)) {
         pwr |= O1BATT_PWR_CHARGING;
-    } else if ((pwr & O1BATT_PWR_ON_LINE) == 0U || (!fully_charged && curr_ma < -200)) {
+    } else if ((pwr & O1BATT_PWR_ON_LINE) == 0U || (!fully_charged && !cp_active && curr_ma < -200)) {
         pwr |= O1BATT_PWR_DISCHARGING;
     }
     if ((pwr & O1BATT_PWR_ON_LINE) == 0U && soc <= 5U && (sources & (O1BATT_SRC_FG_MASTER | O1BATT_SRC_FG_SLAVE | O1BATT_SRC_SC6601A)) != 0U) {
@@ -1387,6 +1399,21 @@ static inline void o1batt_combine_telemetry_ex(
         st->sc_die_temp_c = 30;
     }
     st->pmic_chg_det = (!otg_sourcing && pmic_chg_det) ? 1U : 0U;
+}
+
+static inline void o1batt_combine_telemetry_ex(
+    uint32_t                     board_id,
+    uint32_t                     configured_topo,
+    const O1BATT_FG_SAMPLE      *fg_master,
+    const O1BATT_FG_SAMPLE      *fg_slave,
+    const O1BATT_SC6601A_SAMPLE *sc,
+    uint32_t                     pmic_chg_det,
+    uint32_t                     otg_sourcing,
+    O1BATT_STATUS_INFO          *st
+) {
+    o1batt_combine_telemetry_v3(
+        board_id, configured_topo, fg_master, fg_slave, sc, pmic_chg_det, otg_sourcing, 0U, st
+    );
 }
 
 static inline void o1batt_combine_telemetry(

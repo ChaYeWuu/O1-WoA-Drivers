@@ -549,6 +549,7 @@ typedef struct _O1BATT_DEV_EXT {
     uint32_t               cp_system_sleeping;
     uint32_t               otg_was_sourcing;
     uint32_t               otg_detach_cooldown;
+    uint32_t               fg_miss_streak;
 
     int                    notify_enabled;
     O1_BATTERY_NOTIFY      notify_cfg;
@@ -2296,8 +2297,13 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
 
     (void)KeWaitForSingleObject(&ext->poll_lock, 0, 0, 0, NULL);
 
-    /* 1. Read primary bq27z561 on I2C20 (decoupled from I2C6 so battery always updates!) */
-    (void)o1batt_fg_read_sample(&ext->bus_i2c20, O1BATT_TOPO_AUTO, &fg_m);
+    uint32_t cp_was_active = (ext->cp.state != O1BATT_CP_STATE_OFF) ? 1U : 0U;
+
+    /* 1. Read primary bq27z561 on I2C20 (1x quick retry on transient clock-stretch / bus contention) */
+    if (o1batt_fg_read_sample(&ext->bus_i2c20, O1BATT_TOPO_AUTO, &fg_m) != O1BATT_I2C_OK) {
+        KeStallExecutionProcessor(2000U);
+        (void)o1batt_fg_read_sample(&ext->bus_i2c20, O1BATT_TOPO_AUTO, &fg_m);
+    }
 
     /* 2. Skip unused I2C9 slave probe on jinghu (2S single bq27z561 on I2C20 only) */
     if (ext->board_id != O1BATT_BOARD_JINGHU) {
@@ -2308,8 +2314,23 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
                 ext->i2c9_fg_present = 1U;
             }
         } else if (ext->i2c9_fg_present) {
-            (void)o1batt_fg_read_sample(&ext->bus_i2c9, O1BATT_TOPO_DUAL_PARALLEL, &fg_s);
+            if (o1batt_fg_read_sample(&ext->bus_i2c9, O1BATT_TOPO_DUAL_PARALLEL, &fg_s) != O1BATT_I2C_OK) {
+                KeStallExecutionProcessor(2000U);
+                (void)o1batt_fg_read_sample(&ext->bus_i2c9, O1BATT_TOPO_DUAL_PARALLEL, &fg_s);
+            }
         }
+    }
+
+    /* Hold last valid FG snapshot for up to 3 consecutive double-miss polls so a transient bus hiccup
+     * (e.g. during 100W fast charge with VBAT_PMIC=4.4V) never snaps to the VBAT fallback SoC curve. */
+    if (!fg_m.valid && !fg_s.valid) {
+        if ((ext->fg_master.valid || ext->fg_slave.valid) && ext->fg_miss_streak < 3U) {
+            ext->fg_miss_streak++;
+            fg_m = ext->fg_master;
+            fg_s = ext->fg_slave;
+        }
+    } else {
+        ext->fg_miss_streak = 0U;
     }
 
     /* 3. Read SC6601A @ 0x61 + SC6601A_PD @ 0x62 under O1I2c6Sync */
@@ -2328,12 +2349,16 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
             (void)o1batt_sc6601_read_sample(&ext->bus_i2c6, &sc);
 
             if (ext->pd_active_control) {
+                uint32_t fg_soc_cur  = fg_m.valid ? fg_m.soc_pct : (fg_s.valid ? fg_s.soc_pct : 50U);
+                uint32_t fg_temp_cur = (fg_m.valid && fg_s.valid)
+                                       ? ((fg_m.temp_dk >= fg_s.temp_dk) ? fg_m.temp_dk : fg_s.temp_dk)
+                                       : (fg_m.valid ? fg_m.temp_dk : (fg_s.valid ? fg_s.temp_dk : 2982U));
                 (void)o1batt_pd_step(
                     &ext->bus_i2c6,
                     &ext->pd_state,
                     sc.valid ? sc.vbus_mv : 0U,
-                    fg_m.valid ? fg_m.soc_pct : 50U,
-                    fg_m.valid ? fg_m.temp_dk : 2982U,
+                    fg_soc_cur,
+                    fg_temp_cur,
                     o1b_otg_gpio_cb,
                     ext
                 );
@@ -2361,8 +2386,9 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
                 uint32_t otg_gpio_high = (o1b_gpio_get_bit(ext->va_gpio6, O1_GPIO6_BIT_OTG_BOOST_EN) ||
                                           o1b_gpio_get_bit(ext->va_gpio7, otg_en_bit)) ? 1U : 0U;
                 uint32_t otg_now = o1batt_is_otg_sourcing(&ext->pd_state, otg_gpio_high);
-                int32_t  fg_pack_ma = (fg_m.valid && fg_s.valid) ? (fg_m.current_ma + fg_s.current_ma)
-                                      : (fg_m.valid ? fg_m.current_ma : 0);
+                int32_t  fg_pack_ma = (fg_m.valid && fg_s.valid) ? ((int32_t)fg_m.current_ma + (int32_t)fg_s.current_ma)
+                                      : (fg_m.valid ? ((ext->board_id == O1BATT_BOARD_VIOLIN) ? (int32_t)fg_m.current_ma * 2 : (int32_t)fg_m.current_ma)
+                                                    : (fg_s.valid ? ((ext->board_id == O1BATT_BOARD_VIOLIN) ? (int32_t)fg_s.current_ma * 2 : (int32_t)fg_s.current_ma) : 0));
                 uint32_t otg_prev = (otg_pre || ext->otg_was_sourcing) ? 1U : 0U;
                 uint32_t ext_rp_present = ((ext->pd_state.last_cc_status & 0x10U) != 0U) ? 1U : 0U;
                 if (otg_now) {
@@ -2510,27 +2536,29 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
         }
 
         /* Evaluate JEITA thermal safety; apply allowlisted VINDPM/ICL/ICHG/CHG_EN/WD_RST while external VBUS is online */
-        o1batt_compute_safe_charge_policy(
-            ext->charge_profile,
-            ext->custom_icl_ma,
-            ext->custom_ichg_ma,
-            fg_m.valid ? fg_m.temp_dk : 2982U,
-            sc.valid ? sc.die_temp_c : 30,
-            &pol
-        );
+        {
+            uint32_t batt_tdk_cur = (fg_m.valid && fg_s.valid)
+                                    ? ((fg_m.temp_dk >= fg_s.temp_dk) ? fg_m.temp_dk : fg_s.temp_dk)
+                                    : (fg_m.valid ? fg_m.temp_dk : (fg_s.valid ? fg_s.temp_dk : 2982U));
+            o1batt_compute_safe_charge_policy(
+                ext->charge_profile,
+                ext->custom_icl_ma,
+                ext->custom_ichg_ma,
+                batt_tdk_cur,
+                sc.valid ? sc.die_temp_c : 30,
+                &pol
+            );
 
-        /* Step Dual SC8585 Charge Pump + PPS Closed-Loop Engine on violin (when requested & MIPPS/PD3 settled) */
-        if (ext->board_id == O1BATT_BOARD_VIOLIN && ext->started && ext->mipps_attempted != 0U) {
-            uint32_t sink_ok = (((ext->pd_state.last_cc_status & 0x10U) != 0U) &&
-                                ((ext->pd_state.last_pwr_status & 0x04U) != 0U)) ? 1U : 0U;
-            uint32_t pack_mv = (fg_m.valid && fg_s.valid) ? ((fg_m.voltage_mv + fg_s.voltage_mv) / 2U)
-                               : (fg_m.valid ? fg_m.voltage_mv : 0U);
-            int32_t  pack_ma = (fg_m.valid && fg_s.valid) ? (fg_m.current_ma + fg_s.current_ma)
-                               : (fg_m.valid ? fg_m.current_ma : 0);
-            uint32_t batt_tdk = (fg_m.valid && fg_s.valid)
-                                ? ((fg_m.temp_dk >= fg_s.temp_dk) ? fg_m.temp_dk : fg_s.temp_dk)
-                                : (fg_m.valid ? fg_m.temp_dk : 2982U);
-            o1b_cp_step(ext, pack_mv, pack_ma, batt_tdk, pol.jeita_zone, sc.valid ? sc.die_temp_c : 30, (int)sink_ok);
+            /* Step Dual SC8585 Charge Pump + PPS Closed-Loop Engine on violin (when requested & MIPPS/PD3 settled) */
+            if (ext->board_id == O1BATT_BOARD_VIOLIN && ext->started && ext->mipps_attempted != 0U) {
+                uint32_t sink_ok = (((ext->pd_state.last_cc_status & 0x10U) != 0U) &&
+                                    ((ext->pd_state.last_pwr_status & 0x04U) != 0U)) ? 1U : 0U;
+                uint32_t pack_mv = (fg_m.valid && fg_s.valid) ? (((uint32_t)fg_m.voltage_mv + (uint32_t)fg_s.voltage_mv) / 2U)
+                                   : (fg_m.valid ? (uint32_t)fg_m.voltage_mv : (fg_s.valid ? (uint32_t)fg_s.voltage_mv : 0U));
+                int32_t  pack_ma = (fg_m.valid && fg_s.valid) ? ((int32_t)fg_m.current_ma + (int32_t)fg_s.current_ma)
+                                   : (fg_m.valid ? ((int32_t)fg_m.current_ma * 2) : (fg_s.valid ? ((int32_t)fg_s.current_ma * 2) : 0));
+                o1b_cp_step(ext, pack_mv, pack_ma, batt_tdk_cur, pol.jeita_zone, sc.valid ? sc.die_temp_c : 30, (int)sink_ok);
+            }
         }
 
         if (sc.valid && sc.online && !otg_sourcing && ext->hw_policy_active) {
@@ -2556,10 +2584,18 @@ static void o1b_poll_hardware(O1BATT_DEV_EXT *ext) {
         (void)o1b_read_spmi_chg_det(ext, &pmic_chg);
     }
 
-    /* 5. Combine all sources into unified status & update cached state under mutex */
-    o1batt_combine_telemetry_ex(
-        ext->board_id, ext->configured_topo, &fg_m, &fg_s, &sc, pmic_chg, otg_sourcing, &new_st
-    );
+    /* 5. Combine all sources into unified status & update cached state under mutex.
+     * Keep cp_active=1 while CP is running OR on the single teardown poll when returning to Buck
+     * (non-detach) so PowerState stays steady ON_LINE|CHARGING with zero taskbar flicker. */
+    {
+        uint32_t cp_active = (!otg_sourcing &&
+                              (ext->cp.state != O1BATT_CP_STATE_OFF ||
+                               (cp_was_active && ext->cp.exit_reason != O1BATT_CP_EXIT_DETACHED &&
+                                ((ext->pd_state.last_pwr_status & 0x04U) != 0U)))) ? 1U : 0U;
+        o1batt_combine_telemetry_v3(
+            ext->board_id, ext->configured_topo, &fg_m, &fg_s, &sc, pmic_chg, otg_sourcing, cp_active, &new_st
+        );
+    }
     if (ext->pd_state.initialized) new_st.active_sources |= O1BATT_SRC_SC6601A_PD;
 
     new_st.charge_profile   = ext->charge_profile;
